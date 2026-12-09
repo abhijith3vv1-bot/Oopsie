@@ -1,22 +1,31 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   CalendarClock,
   Check,
   GitBranch,
   MessageSquare,
+  RotateCcw,
+  Send,
   Sparkles,
   User,
   X,
 } from 'lucide-react';
 import type {
+  ChatTurn,
   ParsedReminderDraft,
+  ParseInputResponse,
   ReminderCategory,
   ReminderItem,
   ReminderPriority,
   UserProfile,
 } from '../types/reminder';
-import { parseNaturalInput } from '../services/api';
+import { auth } from '../firebase';
+import { isClientAiAnalysisPaused, parseNaturalInput } from '../services/api';
+import {
+  parseReminderInputLocally,
+  previewNaturalInputLocally,
+} from '../services/localNlp';
 import { adjustOutOfQuietHours } from '../services/time';
 import { AssistantOrb } from './AssistantOrb';
 
@@ -31,55 +40,17 @@ interface AddReminderModalProps {
   onClose: () => void;
 }
 
-const QUICK_ADD_EXAMPLES = [
-  'Remind me to follow up with Rahul about the quotation if he doesn\'t send it by Friday.',
-  'Check with Priya Nair on design feedback tomorrow at 10am',
-  'Call insurance office every 3 days until the claim is approved',
-];
+interface QuickChatBubble {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  quickOptions?: string[];
+  allowCustomDateTimePicker?: boolean;
+}
 
 function toLocalInputValue(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function previewNaturalInput(raw: string): {
-  person: string | null;
-  action: string;
-  dayLabel: string | null;
-  isConditionBased: boolean;
-  conditionText: string | null;
-} {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return {
-      person: null,
-      action: '',
-      dayLabel: null,
-      isConditionBased: false,
-      conditionText: null,
-    };
-  }
-
-  const condMatch = trimmed.match(/\b(if\s+[^.!?]{4,90})/i);
-  const personMatch = trimmed.match(
-    /\b(?:with|to|ask|ping|call|email|from)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/
-  );
-  const dayMatch = trimmed.match(
-    /\b(today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+\w+)\b/i
-  );
-
-  const action = trimmed
-    .replace(/^(?:please\s+)?(?:remind\s+me\s+(?:to|about)?|follow\s+up\s+(?:with)?)\s*/i, '')
-    .replace(/\b(if\s+[^.!?]+)$/i, '')
-    .trim();
-
-  return {
-    person: personMatch ? personMatch[1] : null,
-    action: action || trimmed,
-    dayLabel: dayMatch ? dayMatch[1] : null,
-    isConditionBased: Boolean(condMatch),
-    conditionText: condMatch ? condMatch[1].trim() : null,
-  };
 }
 
 function inferUpcomingFridayLocal(): string {
@@ -109,6 +80,14 @@ export function AddReminderModal({
   const [quickInput, setQuickInput] = useState(initialPrompt || '');
   const [parsingQuick, setParsingQuick] = useState(false);
   const [quickError, setQuickError] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<QuickChatBubble[]>([]);
+  const [activeThread, setActiveThread] = useState<ChatTurn[]>([]);
+  const [inlineDateTime, setInlineDateTime] = useState(() => {
+    const d = new Date(Date.now() + 3600000);
+    d.setMinutes(0, 0, 0);
+    return toLocalInputValue(d);
+  });
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Structured Form state
   const [title, setTitle] = useState('');
@@ -135,7 +114,13 @@ export function AddReminderModal({
   const [conditionDesc, setConditionDesc] = useState('');
   const [intervalDays, setIntervalDays] = useState('');
 
-  const livePreview = useMemo(() => previewNaturalInput(quickInput), [quickInput]);
+  const livePreview = useMemo(() => previewNaturalInputLocally(quickInput), [quickInput]);
+
+  useEffect(() => {
+    if (chatMessages.length > 0 && chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [chatMessages.length]);
 
   const applyParsedToStructured = (draft: ParsedReminderDraft, rawText: string) => {
     setTitle(draft.title);
@@ -154,95 +139,181 @@ export function AddReminderModal({
     setMode('structured');
   };
 
-  const handleQuickParseAndSave = async (saveDirectly: boolean) => {
-    const trimmed = quickInput.trim();
-    if (!trimmed || parsingQuick) return;
+  const resetQuickChat = () => {
+    setChatMessages([]);
+    setActiveThread([]);
+    setQuickInput('');
+    setQuickError(null);
+  };
+
+  const handleReviewInDetailedForm = async () => {
+    const combinedUserText = [
+      ...activeThread.filter((t) => t.role === 'user').map((t) => t.text),
+      quickInput.trim(),
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    if (!combinedUserText || parsingQuick) return;
     setParsingQuick(true);
     setQuickError(null);
 
     try {
-      const res = await parseNaturalInput({
-        input: trimmed,
+      const localRes = parseReminderInputLocally({
+        input: combinedUserText,
         userProfile,
         existingItems,
+        autoCompleteDefaults: true,
+        skipOptionsPrompt: true,
       });
+      const draft = localRes.items[0];
+      if (draft) {
+        applyParsedToStructured(
+          {
+            ...draft,
+            dueAtIso:
+              draft.dueAtIso ||
+              adjustOutOfQuietHours(new Date(Date.now() + 3600000).toISOString(), userProfile),
+          },
+          combinedUserText
+        );
+      } else {
+        setTitle(combinedUserText);
+        setMode('structured');
+      }
+    } finally {
+      setParsingQuick(false);
+    }
+  };
 
-      if (res.items && res.items.length > 0) {
-        const drafts = res.items.map((d) => ({
-          ...d,
-          dueAtIso: adjustOutOfQuietHours(d.dueAtIso, userProfile),
-        }));
-        if (saveDirectly) {
-          onCreateItems(drafts, trimmed);
-          onClose();
-          return;
-        }
-        applyParsedToStructured(drafts[0], trimmed);
+  const handleQuickChatSubmit = async (overrideText?: string) => {
+    const trimmed = (overrideText ?? quickInput).trim();
+    if (!trimmed || parsingQuick) return;
+
+    const historySnapshot = [...activeThread];
+    setParsingQuick(true);
+    setQuickError(null);
+    setQuickInput('');
+    setChatMessages((prev) => [
+      ...prev,
+      {
+        id: crypto.randomUUID(),
+        role: 'user',
+        text: trimmed,
+      },
+    ]);
+
+    const applyResult = (result: ParseInputResponse) => {
+      if (
+        result.action === 'clarify' ||
+        (result.needsClarification && result.clarifyingQuestion)
+      ) {
+        const question = result.clarifyingQuestion || result.assistantReply;
+        setActiveThread((prev) => [
+          ...prev,
+          { role: 'user', text: trimmed },
+          { role: 'assistant', text: question },
+        ]);
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            text: question,
+            quickOptions: result.quickOptions || [],
+            allowCustomDateTimePicker: Boolean(result.allowCustomDateTimePicker),
+          },
+        ]);
         return;
       }
 
-      // If AI asks a clarification, smoothly pre-fill structured preview or use intelligent local fallback
-      const fallbackDate = livePreview.dayLabel?.toLowerCase().includes('friday')
-        ? new Date(inferUpcomingFridayLocal()).toISOString()
-        : new Date(Date.now() + 24 * 3600000).toISOString();
+      const normalizedDrafts: ParsedReminderDraft[] = (result.items || []).map((draft) => ({
+        ...draft,
+        dueAtIso:
+          draft.dueAtIso ||
+          adjustOutOfQuietHours(new Date(Date.now() + 3600000).toISOString(), userProfile),
+      }));
 
-      const fallbackDraft: ParsedReminderDraft = {
-        title:
-          livePreview.action.charAt(0).toUpperCase() + livePreview.action.slice(1) || trimmed,
-        person: livePreview.person,
-        project: null,
-        category: livePreview.person ? 'Work' : 'Personal',
-        priority: /\burgent|important|asap\b/i.test(trimmed) ? 'high' : 'medium',
-        dueAtIso: adjustOutOfQuietHours(fallbackDate, userProfile),
-        needsFollowUp: livePreview.isConditionBased || Boolean(livePreview.person),
-        followUpRule: {
-          enabled: livePreview.isConditionBased || Boolean(livePreview.person),
-          intervalDays: null,
-          description: livePreview.conditionText
-            ? `Condition: ${livePreview.conditionText}`
-            : livePreview.person
-              ? `Follow up with ${livePreview.person}`
-              : null,
-        },
-        initialStatus: livePreview.person ? 'waiting' : 'needs_action',
-      };
-
-      if (saveDirectly) {
-        onCreateItems([fallbackDraft], trimmed);
+      if (normalizedDrafts.length > 0) {
+        const threadSummary =
+          historySnapshot.length > 0
+            ? `${historySnapshot
+                .filter((t) => t.role === 'user')
+                .map((t) => t.text)
+                .join(' · ')} · ${trimmed}`
+            : trimmed;
+        onCreateItems(normalizedDrafts, threadSummary);
         onClose();
-      } else {
-        applyParsedToStructured(fallbackDraft, trimmed);
+        return;
       }
+
+      const followUp =
+        result.clarifyingQuestion ||
+        result.assistantReply ||
+        'What day and time should Oopsie remind you about this?';
+      setActiveThread((prev) => [
+        ...prev,
+        { role: 'user', text: trimmed },
+        { role: 'assistant', text: followUp },
+      ]);
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: followUp,
+          quickOptions: result.quickOptions?.length
+            ? result.quickOptions
+            : ['Today at 6:00 PM', 'Tomorrow at 9:30 AM', 'Tomorrow at 4:00 PM', 'In 1 hour'],
+          allowCustomDateTimePicker: true,
+        },
+      ]);
+    };
+
+    try {
+      let result: ParseInputResponse;
+
+      if (auth.currentUser && !isClientAiAnalysisPaused()) {
+        try {
+          result = await parseNaturalInput({
+            input: trimmed,
+            userProfile,
+            existingItems,
+            conversationHistory: historySnapshot,
+            skipOptionsPrompt: true,
+          });
+        } catch {
+          result = parseReminderInputLocally({
+            input: trimmed,
+            userProfile,
+            existingItems,
+            conversationHistory: historySnapshot,
+            autoCompleteDefaults: false,
+            skipOptionsPrompt: true,
+          });
+        }
+      } else {
+        result = parseReminderInputLocally({
+          input: trimmed,
+          userProfile,
+          existingItems,
+          conversationHistory: historySnapshot,
+          autoCompleteDefaults: false,
+          skipOptionsPrompt: true,
+        });
+      }
+
+      applyResult(result);
     } catch {
-      const fallbackDate = livePreview.dayLabel?.toLowerCase().includes('friday')
-        ? new Date(inferUpcomingFridayLocal()).toISOString()
-        : new Date(Date.now() + 24 * 3600000).toISOString();
-
-      const fallbackDraft: ParsedReminderDraft = {
-        title:
-          livePreview.action.charAt(0).toUpperCase() + livePreview.action.slice(1) || trimmed,
-        person: livePreview.person,
-        project: null,
-        category: livePreview.person ? 'Work' : 'Personal',
-        priority: 'medium',
-        dueAtIso: adjustOutOfQuietHours(fallbackDate, userProfile),
-        needsFollowUp: livePreview.isConditionBased || Boolean(livePreview.person),
-        followUpRule: {
-          enabled: livePreview.isConditionBased || Boolean(livePreview.person),
-          intervalDays: null,
-          description: livePreview.conditionText
-            ? `Condition: ${livePreview.conditionText}`
-            : null,
-        },
-        initialStatus: livePreview.person ? 'waiting' : 'needs_action',
-      };
-
-      if (saveDirectly) {
-        onCreateItems([fallbackDraft], trimmed);
-        onClose();
-      } else {
-        applyParsedToStructured(fallbackDraft, trimmed);
-      }
+      const localFallback = parseReminderInputLocally({
+        input: trimmed,
+        userProfile,
+        existingItems,
+        conversationHistory: historySnapshot,
+        autoCompleteDefaults: false,
+        skipOptionsPrompt: true,
+      });
+      applyResult(localFallback);
     } finally {
       setParsingQuick(false);
     }
@@ -298,6 +369,19 @@ export function AddReminderModal({
     d.setMinutes(0, 0, 0);
     setDueLocal(toLocalInputValue(d));
   };
+
+  const previewTimingText = useMemo(() => {
+    if (livePreview.dayLabel && livePreview.timeLabel) {
+      return `${livePreview.dayLabel} · ${livePreview.timeLabel}`;
+    }
+    if (livePreview.dayLabel) {
+      return `${livePreview.dayLabel} · Oopsie will ask for time`;
+    }
+    if (livePreview.timeLabel) {
+      return `${livePreview.timeLabel} · Oopsie will ask for day`;
+    }
+    return 'Oopsie will ask for day & time';
+  }, [livePreview.dayLabel, livePreview.timeLabel]);
 
   return (
     <div
@@ -378,26 +462,135 @@ export function AddReminderModal({
         <div className="p-5 sm:p-6 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6 overflow-y-auto space-y-5">
           {mode === 'conversational' ? (
             <div className="space-y-4">
+              {/* Multi-turn conversation thread when Oopsie asks clarifying questions (like reminder time) */}
+              {chatMessages.length > 0 && (
+                <div
+                  ref={chatScrollRef}
+                  className="max-h-64 overflow-y-auto rounded-2xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] p-3.5 space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-[#666173] dark:text-[#A7A2B8]">
+                      Quick-Add Chat
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetQuickChat}
+                      className="inline-flex items-center gap-1 text-xs text-[#666173] hover:text-[#24212B] dark:hover:text-[#F5F3FA]"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Start over</span>
+                    </button>
+                  </div>
+
+                  {chatMessages.map((msg, idx) => {
+                    const isLatest = idx === chatMessages.length - 1;
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                      >
+                        <div
+                          className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                            msg.role === 'user'
+                              ? 'bg-[#7657D5] text-white'
+                              : 'bg-white dark:bg-[#1A1726] text-[#24212B] dark:text-[#F5F3FA] border border-[#E6E1F2] dark:border-[#2C2740]'
+                          }`}
+                        >
+                          <p>{msg.text}</p>
+
+                          {isLatest && msg.role === 'assistant' && !parsingQuick && (
+                            <>
+                              {msg.quickOptions && msg.quickOptions.length > 0 && (
+                                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                                  {msg.quickOptions.map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      onClick={() => void handleQuickChatSubmit(opt)}
+                                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#EAE4FF]/70 hover:bg-[#EAE4FF] dark:bg-[#2B2444] dark:hover:bg-[#372E56] border border-[#D5CFE6] dark:border-[#3D3361] text-xs font-medium text-[#4C32A8] dark:text-[#EAE4FF] transition-colors"
+                                    >
+                                      {opt}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
+                              {msg.allowCustomDateTimePicker && (
+                                <div className="mt-2.5 pt-2.5 border-t border-[#EEEAF8] dark:border-[#2C2740] flex flex-wrap items-center gap-2">
+                                  <span className="inline-flex items-center gap-1 text-xs text-[#666173] dark:text-[#A7A2B8]">
+                                    <CalendarClock className="w-3.5 h-3.5" />
+                                    <span>Or pick exact day &amp; time:</span>
+                                  </span>
+                                  <input
+                                    type="datetime-local"
+                                    value={inlineDateTime}
+                                    onChange={(e) => setInlineDateTime(e.target.value)}
+                                    className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-2.5 rounded-lg bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] font-mono text-xs text-[#24212B] dark:text-[#F5F3FA]"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (!inlineDateTime) return;
+                                      const formatted = new Date(inlineDateTime).toLocaleString(
+                                        'en-US',
+                                        {
+                                          weekday: 'short',
+                                          month: 'short',
+                                          day: 'numeric',
+                                          year: 'numeric',
+                                          hour: 'numeric',
+                                          minute: '2-digit',
+                                        }
+                                      );
+                                      void handleQuickChatSubmit(formatted);
+                                    }}
+                                    className="min-h-[44px] sm:min-h-[38px] px-3 py-1.5 rounded-lg bg-[#7657D5] hover:bg-[#6546C4] text-white text-xs font-medium whitespace-nowrap shrink-0"
+                                  >
+                                    Use this time
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               <div>
                 <label
                   htmlFor="quick-add-textarea"
                   className="block text-xs font-semibold text-[#24212B] dark:text-[#F5F3FA] mb-2"
                 >
-                  What conversation or commitment should Oopsie track?
+                  {activeThread.length > 0
+                    ? 'Reply with reminder day, time, or details'
+                    : 'What conversation or commitment should Oopsie track?'}
                 </label>
                 <textarea
                   id="quick-add-textarea"
-                  rows={3}
+                  rows={activeThread.length > 0 ? 2 : 3}
                   autoFocus={typeof window !== 'undefined' && window.innerWidth >= 640}
                   value={quickInput}
                   onChange={(e) => setQuickInput(e.target.value)}
-                  placeholder="Remind me to follow up with Rahul about the quotation if he doesn't send it by Friday."
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleQuickChatSubmit();
+                    }
+                  }}
+                  placeholder={
+                    activeThread.length > 0
+                      ? 'Type a day and time, or pick an option above...'
+                      : 'Describe what you want to follow up on and when...'
+                  }
                   className="w-full rounded-2xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] px-4 py-3 text-sm text-[#24212B] dark:text-[#F5F3FA] placeholder:text-[#8E889C] focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30 focus:border-[#7657D5] resize-none"
                 />
               </div>
 
-              {/* Intelligent Detection Preview */}
-              {quickInput.trim() && (
+              {/* Intelligent Detection Preview before chat starts */}
+              {chatMessages.length === 0 && quickInput.trim() && (
                 <div className="rounded-2xl bg-[#EAE4FF]/45 dark:bg-[#2B2444]/60 border border-[#DDD3FA] dark:border-[#3D3363] p-4 space-y-2">
                   <p className="text-xs font-semibold text-[#7657D5] dark:text-[#C5B4FF]">
                     Oopsie detected
@@ -413,9 +606,7 @@ export function AddReminderModal({
                     </div>
                     <div>
                       <span className="text-[#666173] dark:text-[#A7A2B8]">Timing: </span>
-                      <span className="font-medium font-mono">
-                        {livePreview.dayLabel || 'Next smart slot'}
-                      </span>
+                      <span className="font-medium">{previewTimingText}</span>
                     </div>
                     <div>
                       <span className="text-[#666173] dark:text-[#A7A2B8]">Trigger: </span>
@@ -429,23 +620,6 @@ export function AddReminderModal({
                 </div>
               )}
 
-              {/* Quick Examples */}
-              <div className="space-y-1.5">
-                <p className="text-xs text-[#666173] dark:text-[#A7A2B8]">Try an example:</p>
-                <div className="space-y-1.5">
-                  {QUICK_ADD_EXAMPLES.map((ex) => (
-                    <button
-                      key={ex}
-                      type="button"
-                      onClick={() => setQuickInput(ex)}
-                      className="w-full text-left text-xs text-[#666173] dark:text-[#A7A2B8] hover:text-[#7657D5] dark:hover:text-[#C5B4FF] px-3 py-2 rounded-xl bg-[#FAF9FC] dark:bg-[#12101A] border border-transparent hover:border-[#DDD3FA] dark:hover:border-[#3D3363] transition-colors"
-                    >
-                      &quot;{ex}&quot;
-                    </button>
-                  ))}
-                </div>
-              </div>
-
               {quickError && (
                 <p className="text-xs text-[#D9534F]">{quickError}</p>
               )}
@@ -453,8 +627,8 @@ export function AddReminderModal({
               <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2.5 pt-2">
                 <button
                   type="button"
-                  disabled={!quickInput.trim() || parsingQuick}
-                  onClick={() => void handleQuickParseAndSave(false)}
+                  disabled={(!quickInput.trim() && activeThread.length === 0) || parsingQuick}
+                  onClick={() => void handleReviewInDetailedForm()}
                   className="min-h-[44px] px-4 py-2 rounded-xl border border-[#E6E1F2] dark:border-[#2C2740] text-xs font-semibold text-[#24212B] dark:text-[#F5F3FA] hover:bg-[#FAF9FC] dark:hover:bg-[#2B2444] disabled:opacity-40 transition-colors"
                 >
                   Review &amp; customize fields
@@ -462,11 +636,23 @@ export function AddReminderModal({
                 <button
                   type="button"
                   disabled={!quickInput.trim() || parsingQuick}
-                  onClick={() => void handleQuickParseAndSave(true)}
+                  onClick={() => void handleQuickChatSubmit()}
                   className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#7657D5] hover:bg-[#6445C5] disabled:opacity-40 text-white text-sm font-semibold transition-colors"
                 >
-                  <Check className="w-4 h-4" />
-                  <span>{parsingQuick ? 'Understanding...' : 'Save reminder'}</span>
+                  {activeThread.length > 0 ? (
+                    <Send className="w-4 h-4" />
+                  ) : (
+                    <Check className="w-4 h-4" />
+                  )}
+                  <span>
+                    {parsingQuick
+                      ? 'Understanding...'
+                      : activeThread.length > 0
+                        ? 'Reply'
+                        : livePreview.dayLabel && livePreview.timeLabel
+                          ? 'Save reminder'
+                          : 'Continue'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -482,7 +668,7 @@ export function AddReminderModal({
                   autoFocus={typeof window !== 'undefined' && window.innerWidth >= 640}
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g., Follow up with Rahul about the Q4 quotation"
+                  placeholder="Enter reminder title"
                   className="w-full h-11 px-3.5 rounded-xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm text-[#24212B] dark:text-[#F5F3FA] focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30 focus:border-[#7657D5]"
                 />
               </div>
@@ -512,7 +698,7 @@ export function AddReminderModal({
                       list="oopsie-people-list"
                       value={person}
                       onChange={(e) => setPerson(e.target.value)}
-                      placeholder="e.g., Rahul"
+                      placeholder="Contact name"
                       className="w-full h-11 pl-9 pr-3 rounded-xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm text-[#24212B] dark:text-[#F5F3FA] focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30"
                     />
                     <datalist id="oopsie-people-list">
@@ -531,7 +717,7 @@ export function AddReminderModal({
                     type="text"
                     value={project}
                     onChange={(e) => setProject(e.target.value)}
-                    placeholder="e.g., Q4 Renewal"
+                    placeholder="Project or topic"
                     className="w-full h-11 px-3.5 rounded-xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm text-[#24212B] dark:text-[#F5F3FA] focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30"
                   />
                 </div>
@@ -650,7 +836,7 @@ export function AddReminderModal({
                       type="text"
                       value={conditionDesc}
                       onChange={(e) => setConditionDesc(e.target.value)}
-                      placeholder="e.g., If Rahul hasn't sent the quotation by Friday"
+                      placeholder="Condition to monitor before following up"
                       className="w-full h-11 px-3 rounded-xl bg-white dark:bg-[#1A1726] border border-[#E6E1F2] dark:border-[#2C2740] text-xs text-[#24212B] dark:text-[#F5F3FA]"
                     />
                     <div className="flex flex-wrap items-center gap-2 text-xs text-[#666173] dark:text-[#A7A2B8]">

@@ -3,6 +3,7 @@ import { motion } from 'motion/react';
 import { Brain, FolderKanban, Layers, RefreshCw, Search, Users } from 'lucide-react';
 import type { BrainQueryResponse, ReminderItem, UserProfile } from '../types/reminder';
 import { isClientAiAnalysisPaused, querySecondBrain } from '../services/api';
+import { answerSecondBrainLocally } from '../services/localNlp';
 import { auth } from '../firebase';
 import { formatDueLabel, formatTimelineTimestamp, getPersonInitials } from '../services/time';
 import { AssistantOrb } from './AssistantOrb';
@@ -18,88 +19,11 @@ interface BrainViewProps {
 
 type GroupMode = 'status' | 'person' | 'project';
 
-const SUGGESTED_QUESTIONS = [
-  'What am I waiting on from others?',
-  'What happened with the invoice?',
-  'Show me everything overdue or needing action',
-];
-
-const STOP_WORDS = new Set([
-  'what',
-  'did',
-  'does',
-  'do',
-  'told',
-  'tell',
-  'say',
-  'said',
-  'me',
-  'my',
-  'in',
-  'to',
-  'the',
-  'a',
-  'an',
-  'of',
-  'for',
-  'with',
-  'about',
-  'on',
-  'is',
-  'are',
-  'was',
-  'were',
-  'previous',
-  'last',
-  'latest',
-  'update',
-  'updates',
-  'reminder',
-  'reminders',
-  'remember',
-  'oopsie',
-  'show',
-  'everything',
-  'from',
-]);
-
 function findLocalMemoryMatches(rawQuery: string, items: ReminderItem[]): ReminderItem[] {
-  const tokens = rawQuery
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
-
-  if (tokens.length === 0) return [];
-
-  const scored = items
-    .map((item) => {
-      const haystack = [
-        item.title,
-        item.person || '',
-        item.project || '',
-        item.category,
-        ...item.timeline.map((t) => t.text),
-      ]
-        .join(' ')
-        .toLowerCase();
-
-      let score = 0;
-      for (const tok of tokens) {
-        if (haystack.includes(tok)) {
-          score += 3;
-        } else if (tok.length >= 4) {
-          // Fuzzy 4-char prefix match for minor name typos (e.g. keethu/keerthu)
-          const prefix = tok.slice(0, 4);
-          if (haystack.includes(prefix)) score += 1;
-        }
-      }
-      return { item, score };
-    })
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score);
-
-  return scored.slice(0, 5).map((s) => s.item);
+  const localRes = answerSecondBrainLocally(rawQuery, items);
+  if (localRes.citedItemIds.length === 0) return [];
+  const citedSet = new Set(localRes.citedItemIds);
+  return items.filter((item) => citedSet.has(item.id));
 }
 
 function getLatestHumanNote(item: ReminderItem) {
@@ -144,13 +68,8 @@ export function BrainView({
       return;
     }
 
-    if (!auth.currentUser) {
-      setErrorMsg('Sign in with Google for AI memory answers, or inspect the local keyword matches below.');
-      return;
-    }
-
-    if (isClientAiAnalysisPaused()) {
-      setErrorMsg('AI analysis is paused in Privacy & Security Centre. Showing local keyword matches below.');
+    if (!auth.currentUser || isClientAiAnalysisPaused()) {
+      setAnswer(answerSecondBrainLocally(finalQuery, items));
       return;
     }
 
@@ -328,7 +247,7 @@ export function BrainView({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="e.g., What did Rahul say about the quotation?"
+              placeholder="Ask about any reminder, person, or conversation..."
               className="w-full h-12 pl-10 pr-4 rounded-2xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm text-[#24212B] dark:text-[#F5F3FA] placeholder:text-[#8E889C] focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30 focus:border-[#7657D5]"
             />
           </div>
@@ -340,23 +259,6 @@ export function BrainView({
             {asking ? 'Searching memory...' : 'Ask Oopsie'}
           </button>
         </form>
-
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-          <span className="text-[#8E889C]">Quick questions:</span>
-          {SUGGESTED_QUESTIONS.map((sq) => (
-            <button
-              key={sq}
-              type="button"
-              onClick={() => {
-                setQuery(sq);
-                handleAsk(sq);
-              }}
-              className="text-[#666173] dark:text-[#A7A2B8] hover:text-[#7657D5] dark:hover:text-[#C5B4FF] underline decoration-[#DDD3FA] dark:decoration-[#3D3363] underline-offset-4"
-            >
-              {sq}
-            </button>
-          ))}
-        </div>
 
         {errorMsg && (
           <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 p-4 space-y-3">

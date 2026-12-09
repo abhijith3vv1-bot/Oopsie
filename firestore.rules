@@ -411,8 +411,7 @@ service cloud.firestore {
           && isVerifiedOwner(userId)
           && isValidReminder(incoming(), userId, reminderId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && incoming().updatedAt == request.time;
         allow update: if isValidId(userId)
           && isValidId(reminderId)
           && isVerifiedOwner(userId)
@@ -444,7 +443,7 @@ service cloud.firestore {
         allow delete: if isValidId(userId)
           && isValidId(reminderId)
           && isVerifiedOwner(userId)
-          && existing().ownerId == request.auth.uid;
+          && (!('ownerId' in existing()) || existing().ownerId == request.auth.uid);
       }
 
       match /sessions/{sessionId} {
@@ -459,8 +458,7 @@ service cloud.firestore {
           && isVerifiedOwner(userId)
           && isValidSecuritySession(incoming(), userId, sessionId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && incoming().updatedAt == request.time;
         allow update: if isValidId(userId)
           && isValidId(sessionId)
           && isVerifiedOwner(userId)
@@ -481,7 +479,7 @@ service cloud.firestore {
         allow delete: if isValidId(userId)
           && isValidId(sessionId)
           && isVerifiedOwner(userId)
-          && existing().ownerId == request.auth.uid;
+          && (!('ownerId' in existing()) || existing().ownerId == request.auth.uid);
       }
 
       match /privacySettings/{settingId} {
@@ -495,8 +493,7 @@ service cloud.firestore {
           && isVerifiedOwner(userId)
           && isValidPrivacySettings(incoming(), userId, settingId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && incoming().updatedAt == request.time;
         allow update: if isValidId(userId)
           && isValidId(settingId)
           && isVerifiedOwner(userId)
@@ -518,7 +515,7 @@ service cloud.firestore {
         allow delete: if isValidId(userId)
           && isValidId(settingId)
           && isVerifiedOwner(userId)
-          && existing().ownerId == request.auth.uid;
+          && (!('ownerId' in existing()) || existing().ownerId == request.auth.uid);
       }
 
       match /auditLogs/{logId} {
@@ -532,8 +529,7 @@ service cloud.firestore {
           && isValidId(logId)
           && isVerifiedOwner(userId)
           && isValidAuditLog(incoming(), userId, logId)
-          && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && incoming().createdAt == request.time;
         // Immutable append-only audit logs: normal users cannot modify or delete audit entries
         allow update: if false;
         allow delete: if false;
@@ -551,8 +547,7 @@ service cloud.firestore {
           && isVerifiedOwner(userId)
           && isValidEncryptedContact(incoming(), userId, contactId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && incoming().updatedAt == request.time;
         allow update: if isValidId(userId)
           && isValidId(contactId)
           && isVerifiedOwner(userId)
@@ -571,7 +566,7 @@ service cloud.firestore {
         allow delete: if isValidId(userId)
           && isValidId(contactId)
           && isVerifiedOwner(userId)
-          && existing().ownerId == request.auth.uid;
+          && (!('ownerId' in existing()) || existing().ownerId == request.auth.uid);
       }
     }
   }

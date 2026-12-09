@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { registerSW } from 'virtual:pwa-register';
+import { getActivePushRegistration, isPushEnabled, syncPushSubscription } from '../services/pushNotifications';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
@@ -65,6 +66,36 @@ export function PWAProvider({ children }: { children: ReactNode }) {
   const isIOS = detectIOS();
 
   useEffect(() => {
+    if (import.meta.env.DEV) {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        void navigator.serviceWorker.getRegistrations().then((regs) => {
+          for (const reg of regs) {
+            const scriptUrl =
+              reg.active?.scriptURL ||
+              reg.installing?.scriptURL ||
+              reg.waiting?.scriptURL ||
+              '';
+            if (scriptUrl.endsWith('/push-sw.js')) continue;
+            void reg.unregister();
+          }
+          if (isPushEnabled()) {
+            void getActivePushRegistration().then((reg) => syncPushSubscription(reg));
+          }
+        });
+      }
+      if (typeof caches !== 'undefined') {
+        void caches.keys().then((keys) => {
+          for (const key of keys) {
+            if (key.startsWith('oopsie-shell')) {
+              void caches.delete(key);
+            }
+          }
+        });
+      }
+      return;
+    }
+
+    let cleanupInterval: number | undefined;
     const updateSW = registerSW({
       immediate: false,
       onNeedRefresh() {
@@ -75,15 +106,20 @@ export function PWAProvider({ children }: { children: ReactNode }) {
       },
       onRegisteredSW(_swUrl, registration) {
         if (!registration) return;
-        const interval = window.setInterval(() => {
+        if (isPushEnabled()) {
+          void syncPushSubscription(registration);
+        }
+        cleanupInterval = window.setInterval(() => {
           if (navigator.onLine) {
             void registration.update().catch(() => {});
           }
         }, 60 * 60 * 1000);
-        return () => window.clearInterval(interval);
       },
     });
     updateSWRef.current = updateSW;
+    return () => {
+      if (cleanupInterval) window.clearInterval(cleanupInterval);
+    };
   }, []);
 
   useEffect(() => {

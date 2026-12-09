@@ -243,9 +243,27 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
 
   const registerCurrentDeviceSession = useCallback(
     async (uid: string) => {
-      await registerOrTouchSession(uid, currentSessionId, deviceLabel, browserSummary);
-      const settings = await loadOrCreatePrivacySettings(uid, getLocalVaultKeyVersion());
-      setPrivacySettings(settings);
+      try {
+        await registerOrTouchSession(uid, currentSessionId, deviceLabel, browserSummary);
+      } catch (err) {
+        console.warn('[Oopsie session sync]', err instanceof Error ? err.message : err);
+      }
+      try {
+        const settings = await loadOrCreatePrivacySettings(uid, getLocalVaultKeyVersion());
+        setPrivacySettings(settings);
+      } catch (err) {
+        console.warn('[Oopsie privacy sync]', err instanceof Error ? err.message : err);
+        setPrivacySettings((prev) =>
+          prev || {
+            id: 'config',
+            ownerId: uid,
+            aiAnalysisPaused: false,
+            gmailSyncPaused: false,
+            calendarSyncPaused: false,
+            keyVersion: getLocalVaultKeyVersion(),
+          }
+        );
+      }
     },
     [currentSessionId, deviceLabel, browserSummary]
   );

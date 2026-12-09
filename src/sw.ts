@@ -21,12 +21,22 @@ interface SWFetchEvent extends SWExtendableEvent {
   respondWith(response: Promise<Response> | Response): void;
 }
 
+interface SWMessagePayload {
+  title?: string;
+  options?: NotificationOptions;
+  itemId?: string;
+  body?: string;
+  tag?: string;
+  dueMs?: number;
+}
+
 interface SWMessageEvent extends SWExtendableEvent {
-  data?: { type?: string };
+  data?: { type?: string; payload?: SWMessagePayload };
 }
 
 interface SWNotificationData {
   itemId?: string;
+  url?: string;
 }
 
 interface SWNotification {
@@ -37,6 +47,30 @@ interface SWNotification {
 interface SWNotificationEvent extends SWExtendableEvent {
   action: string;
   notification: SWNotification;
+}
+
+interface SWPushData {
+  json(): unknown;
+  text(): string;
+}
+
+interface SWPushEvent extends SWExtendableEvent {
+  data?: SWPushData | null;
+}
+
+interface SWPushSubscriptionChangeEvent extends SWExtendableEvent {
+  oldSubscription?: PushSubscription;
+}
+
+interface SWRegistration {
+  showNotification(title: string, options?: NotificationOptions): Promise<void>;
+  getNotifications(filter?: { tag?: string; includeTriggered?: boolean }): Promise<SWNotification[]>;
+  pushManager?: {
+    subscribe(options: {
+      userVisibleOnly: boolean;
+      applicationServerKey?: BufferSource | string | null;
+    }): Promise<PushSubscription>;
+  };
 }
 
 interface SWWindowClient {
@@ -54,16 +88,23 @@ interface SWClients {
 interface SWGlobalScope {
   location: Location;
   clients: SWClients;
+  registration: SWRegistration;
+  TimestampTrigger?: new (timestamp: number) => unknown;
   skipWaiting(): Promise<void>;
   addEventListener(type: 'install', listener: (event: SWExtendableEvent) => void): void;
   addEventListener(type: 'activate', listener: (event: SWExtendableEvent) => void): void;
   addEventListener(type: 'fetch', listener: (event: SWFetchEvent) => void): void;
   addEventListener(type: 'message', listener: (event: SWMessageEvent) => void): void;
+  addEventListener(type: 'push', listener: (event: SWPushEvent) => void): void;
+  addEventListener(
+    type: 'pushsubscriptionchange',
+    listener: (event: SWPushSubscriptionChangeEvent) => void
+  ): void;
   addEventListener(type: 'notificationclick', listener: (event: SWNotificationEvent) => void): void;
 }
 
 const sw = self as unknown as SWGlobalScope;
-const CACHE_NAME = 'oopsie-shell-v2';
+const CACHE_NAME = 'oopsie-shell-v3';
 
 // vite-plugin-pwa injects static app-shell precache entries here during build
 const injectedManifest: Array<PrecacheEntry | string> = self.__WB_MANIFEST || [];
@@ -83,12 +124,23 @@ const PRECACHE_URLS = Array.from(
   ])
 );
 
-const STATIC_DESTINATIONS = new Set(['script', 'style', 'image', 'font', 'manifest']);
-const STATIC_ASSET_EXT = /\.(?:js|mjs|css|svg|png|jpe?g|webp|ico|woff2?|webmanifest)$/i;
+const STATIC_DESTINATIONS = new Set(['script', 'style', 'image', 'font']);
+const STATIC_ASSET_EXT = /\.(?:js|mjs|css|svg|png|jpe?g|webp|ico|woff2?)$/i;
 
 function isSensitiveOrDynamicPath(url: URL): boolean {
   if (url.pathname.startsWith('/api/')) return true;
   if (url.pathname.startsWith('/__/')) return true;
+  if (
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/@vite') ||
+    url.pathname.startsWith('/@fs/') ||
+    url.pathname.startsWith('/@id/') ||
+    url.pathname.startsWith('/node_modules/') ||
+    url.pathname === '/dev-sw.js' ||
+    /\.(?:ts|tsx|jsx)(?:$|\?)/i.test(url.pathname)
+  ) {
+    return true;
+  }
   // Never cache parameterized URLs (e.g. Web Share Target ?text=..., ?alarmAction=..., OAuth codes/tokens)
   if (url.search && url.search.length > 0) return true;
   return false;
@@ -96,8 +148,8 @@ function isSensitiveOrDynamicPath(url: URL): boolean {
 
 function isStaticAssetRequest(request: Request, url: URL): boolean {
   if (isSensitiveOrDynamicPath(url)) return false;
-  if (STATIC_DESTINATIONS.has(request.destination)) return true;
   if (url.pathname.startsWith('/assets/')) return true;
+  if (STATIC_DESTINATIONS.has(request.destination)) return true;
   return STATIC_ASSET_EXT.test(url.pathname);
 }
 
@@ -111,8 +163,54 @@ sw.addEventListener('install', (event) => {
 });
 
 sw.addEventListener('message', (event) => {
-  if (event.data?.type === 'SKIP_WAITING') {
+  const type = event.data?.type;
+  const payload = event.data?.payload;
+
+  if (type === 'SKIP_WAITING') {
     event.waitUntil(sw.skipWaiting());
+    return;
+  }
+
+  if (type === 'OOPSIE_SHOW_NOTIFICATION' && payload?.title) {
+    event.waitUntil(
+      sw.registration.showNotification(payload.title, payload.options || {})
+    );
+    return;
+  }
+
+  if (type === 'OOPSIE_SCHEDULE_NOTIFICATION' && payload?.dueMs && payload.title) {
+    if (typeof sw.TimestampTrigger === 'function') {
+      const TriggerCtor = sw.TimestampTrigger;
+      const itemId = payload.itemId || '';
+      event.waitUntil(
+        sw.registration.showNotification(payload.title, {
+          body: payload.body || 'Tap to record what happened next or snooze.',
+          icon: '/pwa-192x192.png',
+          badge: '/pwa-192x192.png',
+          tag: payload.tag || (itemId ? `oopsie-alarm-${itemId}` : 'oopsie-push'),
+          showTrigger: new TriggerCtor(payload.dueMs),
+          data: {
+            itemId,
+            url: itemId ? `/?alarmAction=open&itemId=${encodeURIComponent(itemId)}` : '/',
+          },
+          actions: [
+            { action: 'done', title: 'Done' },
+            { action: 'snooze-10', title: 'Snooze 10 min' },
+          ],
+        } as NotificationOptions)
+      );
+    }
+    return;
+  }
+
+  if (type === 'OOPSIE_CANCEL_NOTIFICATION' && payload?.tag) {
+    event.waitUntil(
+      sw.registration
+        .getNotifications({ tag: payload.tag, includeTriggered: true })
+        .then((list) => {
+          list.forEach((n) => n.close());
+        })
+    );
   }
 });
 
@@ -134,20 +232,28 @@ sw.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   // Strictly ignore cross-origin traffic (Firestore, Firebase Auth, Gmail/Calendar APIs, Gemini, etc.)
   if (url.origin !== sw.location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/__/')) return;
+  if (isSensitiveOrDynamicPath(url)) return;
 
-  // Navigation requests: network-first, cache only clean root shell, fallback to cached shell offline
-  if (request.mode === 'navigate') {
+  // Navigation requests & unhashed shell files (/manifest.webmanifest): network-first, fallback to cache offline
+  if (request.mode === 'navigate' || url.pathname === '/manifest.webmanifest') {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (response.ok && url.pathname === '/' && !url.search) {
+          if (
+            response.ok &&
+            response.type === 'basic' &&
+            (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/manifest.webmanifest')
+          ) {
+            const cacheKey = url.pathname === '/index.html' ? '/' : url.pathname;
             const copy = response.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put('/', copy));
+            void caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
           }
           return response;
         })
         .catch(async () => {
+          if (url.pathname === '/manifest.webmanifest') {
+            return (await caches.match('/manifest.webmanifest')) || Response.error();
+          }
           return (
             (await caches.match('/')) ||
             (await caches.match('/index.html')) ||
@@ -158,7 +264,7 @@ sw.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Only cache same-origin static assets (JS, CSS, fonts, images, manifest). Everything else is network-only.
+  // Only cache same-origin static assets (hashed JS/CSS, fonts, icons). Everything else is network-only.
   if (!isStaticAssetRequest(request, url)) return;
 
   event.respondWith(
@@ -178,10 +284,82 @@ sw.addEventListener('fetch', (event) => {
   );
 });
 
+sw.addEventListener('push', (event) => {
+  let payload: {
+    title: string;
+    body: string;
+    itemId: string;
+    tag?: string;
+    url?: string;
+  } = {
+    title: 'Oopsie Reminder',
+    body: 'Tap to check your follow-up.',
+    itemId: '',
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json() as Partial<typeof payload>;
+      if (parsed && typeof parsed === 'object') {
+        payload = {
+          title: typeof parsed.title === 'string' && parsed.title ? parsed.title : payload.title,
+          body: typeof parsed.body === 'string' && parsed.body ? parsed.body : payload.body,
+          itemId: typeof parsed.itemId === 'string' ? parsed.itemId : '',
+          tag: typeof parsed.tag === 'string' ? parsed.tag : undefined,
+          url: typeof parsed.url === 'string' ? parsed.url : undefined,
+        };
+      }
+    } catch {
+      const text = event.data.text();
+      if (text) payload.body = text;
+    }
+  }
+
+  const tag =
+    payload.tag || (payload.itemId ? `oopsie-alarm-${payload.itemId}` : 'oopsie-push');
+  const url =
+    payload.url ||
+    (payload.itemId ? `/?alarmAction=open&itemId=${encodeURIComponent(payload.itemId)}` : '/');
+
+  event.waitUntil(
+    sw.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag,
+      renotify: true,
+      vibrate: [200, 100, 200, 100, 400],
+      data: {
+        itemId: payload.itemId,
+        url,
+      },
+      actions: [
+        { action: 'done', title: 'Done' },
+        { action: 'snooze-10', title: 'Snooze 10 min' },
+      ],
+    } as NotificationOptions)
+  );
+});
+
+sw.addEventListener('pushsubscriptionchange', (event) => {
+  const key = event.oldSubscription?.options?.applicationServerKey;
+  if (!key || !sw.registration.pushManager) return;
+
+  event.waitUntil(
+    sw.registration.pushManager
+      .subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: key,
+      })
+      .catch(() => {})
+  );
+});
+
 sw.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const action = event.action || 'open';
   const itemId = event.notification.data?.itemId || '';
+  const customUrl = event.notification.data?.url || '/';
 
   event.waitUntil(
     sw.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
@@ -199,7 +377,7 @@ sw.addEventListener('notificationclick', (event) => {
 
       const targetUrl = itemId
         ? `/?alarmAction=${encodeURIComponent(action)}&itemId=${encodeURIComponent(itemId)}`
-        : '/';
+        : customUrl;
       await sw.clients.openWindow(targetUrl);
     })
   );

@@ -251,7 +251,7 @@ export function PeopleView({
                   type="text"
                   value={formRole}
                   onChange={(e) => setFormRole(e.target.value)}
-                  placeholder="Role (e.g., Account Lead)"
+                  placeholder="Role or title"
                   className="h-10 px-3 rounded-xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm"
                 />
                 <input
@@ -536,7 +536,7 @@ export function PeopleView({
             No contacts found yet
           </p>
           <p className="text-xs text-[#666173] dark:text-[#A7A2B8] max-w-sm">
-            Mention a person in any reminder (like &quot;Follow up with Rahul&quot;) or add a contact profile here.
+            Mention a person when creating any reminder or add a contact profile here.
           </p>
         </div>
       ) : (

@@ -7,12 +7,14 @@ import type {
   ChatItemUpdate,
   ChatTurn,
   ParsedReminderDraft,
+  ParseInputResponse,
   ReminderCategory,
   ReminderItem,
   ReminderPriority,
   UserProfile,
 } from '../types/reminder';
 import { parseNaturalInput } from '../services/api';
+import { parseReminderInputLocally } from '../services/localNlp';
 import { adjustOutOfQuietHours } from '../services/time';
 import { useFirebaseAuth } from '../contexts/FirebaseContext';
 import { AssistantOrb } from './AssistantOrb';
@@ -51,12 +53,6 @@ interface SpeechRecognitionLike {
   start: () => void;
   stop: () => void;
 }
-
-const EXAMPLE_PROMPTS = [
-  "Remind me to follow up with Rahul about the quotation if he doesn't send it by Friday.",
-  'Call Mom tonight at 8pm and pay electricity bill Friday morning',
-  'Check with Priya every 2 days until the contract is signed',
-];
 
 export function CaptureBar({
   userProfile,
@@ -167,6 +163,127 @@ export function CaptureBar({
     recognition.start();
   };
 
+  const applyParseResult = (result: ParseInputResponse, trimmed: string) => {
+    if (result.action === 'clarify' || (result.needsClarification && result.clarifyingQuestion)) {
+      const question = result.clarifyingQuestion || result.assistantReply;
+      setActiveThread((prev) => [
+        ...prev,
+        { role: 'user', text: trimmed },
+        { role: 'assistant', text: question },
+      ]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: question,
+          timestamp: new Date().toISOString(),
+          quickOptions: result.quickOptions || [],
+          allowCustomDateTimePicker: Boolean(result.allowCustomDateTimePicker),
+        },
+      ]);
+      onMoodChange('idle');
+    } else if (result.action === 'update_item' && result.itemUpdate) {
+      setActiveThread([]);
+      const updatedItem = onApplyChatUpdate(result.itemUpdate, trimmed);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: result.assistantReply,
+          timestamp: new Date().toISOString(),
+          createdItems: updatedItem ? [updatedItem] : undefined,
+        },
+      ]);
+      onMoodChange('happy');
+      setTimeout(() => onMoodChange('idle'), 2000);
+    } else if (result.action === 'answer_query' || result.action === 'chitchat') {
+      setActiveThread([]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: result.assistantReply,
+          timestamp: new Date().toISOString(),
+          citedIds: result.citedItemIds || [],
+        },
+      ]);
+      onMoodChange('idle');
+    } else {
+      const normalizedDrafts: ParsedReminderDraft[] = (result.items || []).map((draft) => ({
+        ...draft,
+        dueAtIso:
+          draft.dueAtIso ||
+          adjustOutOfQuietHours(new Date(Date.now() + 3600000).toISOString(), userProfile),
+      }));
+
+      if (normalizedDrafts.length === 0) {
+        const followUp =
+          result.clarifyingQuestion ||
+          result.assistantReply ||
+          "Tell me what you'd like Oopsie to remember and when (or tap Quick fields below) so I can save it right away.";
+        setActiveThread((prev) => [
+          ...prev,
+          { role: 'user', text: trimmed },
+          { role: 'assistant', text: followUp },
+        ]);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            text: followUp,
+            timestamp: new Date().toISOString(),
+            quickOptions: result.quickOptions || [],
+            allowCustomDateTimePicker: Boolean(result.allowCustomDateTimePicker),
+          },
+        ]);
+        onMoodChange('idle');
+        return;
+      }
+
+      const threadSummary =
+        activeThread.length > 0
+          ? `${activeThread.filter((t) => t.role === 'user').map((t) => t.text).join(' · ')} · ${trimmed}`
+          : trimmed;
+      setActiveThread([]);
+      setTopicBoundaryIndex(Math.min(20, messages.length + 2));
+
+      const created = onCreateItems(normalizedDrafts, threadSummary);
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: result.assistantReply,
+          timestamp: new Date().toISOString(),
+          createdItems: created,
+        },
+      ]);
+      onMoodChange(created.length > 0 ? 'happy' : 'idle');
+      if (created.length > 0) {
+        setTimeout(() => onMoodChange('idle'), 2200);
+      }
+    }
+  };
+
+  const handleLocalSaveFallback = (failedInput: string) => {
+    const trimmed = failedInput.trim();
+    if (!trimmed) return;
+    const localResult = parseReminderInputLocally({
+      input: trimmed,
+      userProfile,
+      existingItems: items,
+      conversationHistory: activeThread,
+      autoCompleteDefaults: true,
+    });
+    setApiErrorBanner(null);
+    applyParseResult(localResult, trimmed);
+  };
+
   const handleSubmit = async (overrideText?: string) => {
     const trimmed = (overrideText ?? text).trim();
     if (!trimmed || isParsing) return;
@@ -199,43 +316,15 @@ export function CaptureBar({
     setMessages((prev) => [...prev, userMsg].slice(-20));
     setText('');
 
-    if (!user) {
-      setManualTitle(trimmed);
-      setShowManualForm(true);
-      setApiErrorBanner(
-        'Sign in with Google to use AI natural-language parsing, or save directly using Quick fields below.'
-      );
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          text: 'You are in local guest mode—sign in with Google for AI parsing, or save right away with the Quick fields form below.',
-          timestamp: new Date().toISOString(),
-          isError: true,
-        },
-      ]);
-      onMoodChange('idle');
-      return;
-    }
-
-    if (privacySettings?.aiAnalysisPaused) {
-      setManualTitle(trimmed);
-      setShowManualForm(true);
-      setApiErrorBanner(
-        'AI analysis is paused in your Privacy & Security Centre. Use Quick fields below or resume AI anytime.'
-      );
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          text: 'AI analysis is currently paused in your Privacy & Security Centre. Save this reminder offline using Quick fields below.',
-          timestamp: new Date().toISOString(),
-          isError: true,
-        },
-      ]);
-      onMoodChange('idle');
+    if (!user || privacySettings?.aiAnalysisPaused) {
+      setApiErrorBanner(null);
+      const localResult = parseReminderInputLocally({
+        input: trimmed,
+        userProfile,
+        existingItems: items,
+        conversationHistory: sessionHistory,
+      });
+      applyParseResult(localResult, trimmed);
       return;
     }
 
@@ -251,110 +340,7 @@ export function CaptureBar({
         conversationHistory: sessionHistory,
       });
 
-      if (result.action === 'clarify' || (result.needsClarification && result.clarifyingQuestion)) {
-        const question = result.clarifyingQuestion || result.assistantReply;
-        setActiveThread((prev) => [
-          ...prev,
-          { role: 'user', text: trimmed },
-          { role: 'assistant', text: question },
-        ]);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            text: question,
-            timestamp: new Date().toISOString(),
-            quickOptions: result.quickOptions || [],
-            allowCustomDateTimePicker: Boolean(result.allowCustomDateTimePicker),
-          },
-        ]);
-        onMoodChange('idle');
-      } else if (result.action === 'update_item' && result.itemUpdate) {
-        setActiveThread([]);
-        const updatedItem = onApplyChatUpdate(result.itemUpdate, trimmed);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            text: result.assistantReply,
-            timestamp: new Date().toISOString(),
-            createdItems: updatedItem ? [updatedItem] : undefined,
-          },
-        ]);
-        onMoodChange('happy');
-        setTimeout(() => onMoodChange('idle'), 2000);
-      } else if (result.action === 'answer_query' || result.action === 'chitchat') {
-        setActiveThread([]);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            text: result.assistantReply,
-            timestamp: new Date().toISOString(),
-            citedIds: result.citedItemIds || [],
-          },
-        ]);
-        onMoodChange('idle');
-      } else {
-        const normalizedDrafts: ParsedReminderDraft[] = (result.items || []).map((draft) => ({
-          ...draft,
-          dueAtIso:
-            draft.dueAtIso ||
-            adjustOutOfQuietHours(new Date(Date.now() + 3600000).toISOString(), userProfile),
-        }));
-
-        if (normalizedDrafts.length === 0) {
-          const followUp =
-            result.clarifyingQuestion ||
-            result.assistantReply ||
-            "Tell me what you'd like Oopsie to remember and when (or tap Manual below) so I can save it right away.";
-          setActiveThread((prev) => [
-            ...prev,
-            { role: 'user', text: trimmed },
-            { role: 'assistant', text: followUp },
-          ]);
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: crypto.randomUUID(),
-              role: 'assistant',
-              text: followUp,
-              timestamp: new Date().toISOString(),
-              quickOptions: result.quickOptions || [],
-              allowCustomDateTimePicker: Boolean(result.allowCustomDateTimePicker),
-            },
-          ]);
-          onMoodChange('idle');
-          return;
-        }
-
-        const threadSummary =
-          activeThread.length > 0
-            ? `${activeThread.filter((t) => t.role === 'user').map((t) => t.text).join(' · ')} · ${trimmed}`
-            : trimmed;
-        setActiveThread([]);
-        setTopicBoundaryIndex(Math.min(20, messages.length + 2));
-
-        const created = onCreateItems(normalizedDrafts, threadSummary);
-
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            text: result.assistantReply,
-            timestamp: new Date().toISOString(),
-            createdItems: created,
-          },
-        ]);
-        onMoodChange(created.length > 0 ? 'happy' : 'idle');
-        if (created.length > 0) {
-          setTimeout(() => onMoodChange('idle'), 2200);
-        }
-      }
+      applyParseResult(result, trimmed);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Something went wrong.';
       setApiErrorBanner(errMsg);
@@ -364,7 +350,7 @@ export function CaptureBar({
         {
           id: crypto.randomUUID(),
           role: 'assistant',
-          text: `Oopsie hit a quick snag reaching its parser (${errMsg}). Tap Retry below to keep going right here.`,
+          text: `Oopsie couldn't reach its AI parser (${errMsg}). You can retry, save smartly on-device, or use Quick fields.`,
           timestamp: new Date().toISOString(),
           isError: true,
           lastFailedInput: trimmed,
@@ -499,23 +485,6 @@ export function CaptureBar({
         </div>
       </div>
 
-      {/* Quick inspiration prompts when no active conversation */}
-      {messages.length === 0 && !showManualForm && (
-        <div className="flex flex-wrap items-center gap-2 px-1">
-          <span className="text-xs text-[#666173] dark:text-[#A7A2B8]">Try:</span>
-          {EXAMPLE_PROMPTS.map((example) => (
-            <button
-              key={example}
-              type="button"
-              onClick={() => setText(example)}
-              className="text-left text-xs text-[#666173] dark:text-[#A7A2B8] hover:text-[#7657D5] dark:hover:text-[#B9A7F5] underline decoration-[#D5CFE6] dark:decoration-[#3A3352] underline-offset-4 transition-colors"
-            >
-              &quot;{example}&quot;
-            </button>
-          ))}
-        </div>
-      )}
-
       {/* Conversational capture feedback */}
       <AnimatePresence>
         {messages.length > 0 && (
@@ -568,6 +537,13 @@ export function CaptureBar({
                             className="min-h-[32px] px-3 py-1 rounded-lg bg-[#7657D5] hover:bg-[#6546C4] text-white text-xs font-medium"
                           >
                             Retry message
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleLocalSaveFallback(msg.lastFailedInput!)}
+                            className="min-h-[32px] px-3 py-1 rounded-lg bg-white dark:bg-[#1A1726] border border-[#E6E1F2] dark:border-[#2C2740] text-xs font-medium text-[#24212B] dark:text-[#F5F3FA] hover:border-[#7657D5]"
+                          >
+                            Save smartly on-device
                           </button>
                           <button
                             type="button"
@@ -714,7 +690,7 @@ export function CaptureBar({
                   required
                   value={manualTitle}
                   onChange={(e) => setManualTitle(e.target.value)}
-                  placeholder="e.g., Follow up with Rahul about quotation"
+                  placeholder="Enter what you want to remember"
                   className="w-full h-11 px-3.5 rounded-xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30"
                 />
               </div>
@@ -727,7 +703,7 @@ export function CaptureBar({
                   type="text"
                   value={manualPerson}
                   onChange={(e) => setManualPerson(e.target.value)}
-                  placeholder="e.g., Rahul"
+                  placeholder="Optional contact name"
                   className="w-full h-11 px-3.5 rounded-xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30"
                 />
               </div>

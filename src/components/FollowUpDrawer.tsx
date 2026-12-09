@@ -14,7 +14,13 @@ import type {
   UpdateSummaryResponse,
   UserProfile,
 } from '../types/reminder';
-import { generateCheckInQuestion, submitFollowUpUpdate } from '../services/api';
+import { auth } from '../firebase';
+import {
+  generateCheckInQuestion,
+  isClientAiAnalysisPaused,
+  submitFollowUpUpdate,
+} from '../services/api';
+import { extractLocalDateTimeSignal, localCheckInReply } from '../services/localNlp';
 import {
   adjustOutOfQuietHours,
   formatDueLabel,
@@ -63,6 +69,20 @@ export function FollowUpDrawer({
 
   useEffect(() => {
     if (!triggerCheckInOnOpen || item.status === 'closed') return;
+    const setLocalCheckInPrompt = () => {
+      setCheckInQuestion(
+        item.person
+          ? `Did ${item.person} get back to you about "${item.title}"? What happened?`
+          : `How did "${item.title}" go? Is it wrapped up or do we need a follow-up?`
+      );
+      setQuickReplies(['All done, close it', 'Waiting on their reply', 'Check again in 2 days']);
+    };
+
+    if (!auth.currentUser || isClientAiAnalysisPaused()) {
+      setLocalCheckInPrompt();
+      return;
+    }
+
     let active = true;
     setLoadingQuestion(true);
     generateCheckInQuestion(item, userProfile)
@@ -73,12 +93,7 @@ export function FollowUpDrawer({
       })
       .catch(() => {
         if (!active) return;
-        setCheckInQuestion(
-          item.person
-            ? `Did ${item.person} get back to you about "${item.title}"? What happened?`
-            : `How did "${item.title}" go? Is it wrapped up or do we need a follow-up?`
-        );
-        setQuickReplies(['All done, close it', 'Waiting on their reply', 'Check again in 2 days']);
+        setLocalCheckInPrompt();
       })
       .finally(() => {
         if (active) setLoadingQuestion(false);
@@ -89,100 +104,94 @@ export function FollowUpDrawer({
     };
   }, [item.id, triggerCheckInOnOpen]);
 
+  const applyUpdateResult = (
+    result: UpdateSummaryResponse,
+    finalReply: string,
+    nowIso: string
+  ) => {
+    const userEntry = {
+      id: crypto.randomUUID(),
+      type: 'user_update' as const,
+      text: finalReply,
+      timestamp: nowIso,
+    };
+    const summaryEntry = {
+      id: crypto.randomUUID(),
+      type: 'ai_summary' as const,
+      text: result.summary,
+      timestamp: nowIso,
+    };
+
+    const nextStatus = result.isResolved ? 'closed' : result.suggestedStatus;
+    const replyHasExplicitTime = extractLocalDateTimeSignal(finalReply).hasTime;
+    const adjustedNextDue = result.nextFollowUpIso
+      ? replyHasExplicitTime
+        ? result.nextFollowUpIso
+        : adjustOutOfQuietHours(result.nextFollowUpIso, userProfile)
+      : item.dueAt;
+
+    const updated: ReminderItem = {
+      ...item,
+      status: nextStatus,
+      dueAt: result.isResolved ? item.dueAt : adjustedNextDue,
+      lastActivityAt: nowIso,
+      closedAt: result.isResolved ? nowIso : null,
+      timeline: [
+        ...item.timeline,
+        ...(checkInQuestion
+          ? [
+              {
+                id: crypto.randomUUID(),
+                type: 'checkin_asked' as const,
+                text: checkInQuestion,
+                timestamp: nowIso,
+              },
+            ]
+          : []),
+        userEntry,
+        summaryEntry,
+        ...(result.isResolved
+          ? [
+              {
+                id: crypto.randomUUID(),
+                type: 'closed' as const,
+                text: 'Loop marked closed.',
+                timestamp: nowIso,
+              },
+            ]
+          : []),
+      ],
+    };
+
+    onUpdateItem(updated, result.isResolved);
+    setCheckInQuestion(null);
+    setPendingProposal(result);
+  };
+
   const handleSendUpdate = async (textToSend?: string) => {
     const finalReply = (textToSend ?? replyText).trim();
     if (!finalReply || submittingReply) return;
 
-    setSubmittingReply(true);
     setReplyText('');
     const nowIso = new Date().toISOString();
 
+    if (!auth.currentUser || isClientAiAnalysisPaused()) {
+      const localResult = localCheckInReply(item, finalReply, userProfile);
+      applyUpdateResult(localResult, finalReply, nowIso);
+      return;
+    }
+
+    setSubmittingReply(true);
     try {
       const result = await submitFollowUpUpdate({
         item,
         userReply: finalReply,
         userProfile,
       });
-
-      const userEntry = {
-        id: crypto.randomUUID(),
-        type: 'user_update' as const,
-        text: finalReply,
-        timestamp: nowIso,
-      };
-      const summaryEntry = {
-        id: crypto.randomUUID(),
-        type: 'ai_summary' as const,
-        text: result.summary,
-        timestamp: nowIso,
-      };
-
-      const nextStatus = result.isResolved ? 'closed' : result.suggestedStatus;
-      const adjustedNextDue = result.nextFollowUpIso
-        ? adjustOutOfQuietHours(result.nextFollowUpIso, userProfile)
-        : item.dueAt;
-
-      const updated: ReminderItem = {
-        ...item,
-        status: nextStatus,
-        dueAt: result.isResolved ? item.dueAt : adjustedNextDue,
-        lastActivityAt: nowIso,
-        closedAt: result.isResolved ? nowIso : null,
-        timeline: [
-          ...item.timeline,
-          ...(checkInQuestion
-            ? [
-                {
-                  id: crypto.randomUUID(),
-                  type: 'checkin_asked' as const,
-                  text: checkInQuestion,
-                  timestamp: nowIso,
-                },
-              ]
-            : []),
-          userEntry,
-          summaryEntry,
-          ...(result.isResolved
-            ? [
-                {
-                  id: crypto.randomUUID(),
-                  type: 'closed' as const,
-                  text: 'Loop marked closed.',
-                  timestamp: nowIso,
-                },
-              ]
-            : []),
-        ],
-      };
-
-      onUpdateItem(updated, result.isResolved);
-      setCheckInQuestion(null);
-      setPendingProposal(result);
+      applyUpdateResult(result, finalReply, nowIso);
     } catch {
-      const nowFallback = new Date().toISOString();
-      const updated: ReminderItem = {
-        ...item,
-        status: 'waiting',
-        lastActivityAt: nowFallback,
-        timeline: [
-          ...item.timeline,
-          {
-            id: crypto.randomUUID(),
-            type: 'user_update',
-            text: finalReply,
-            timestamp: nowFallback,
-          },
-        ],
-      };
-      onUpdateItem(updated, false);
-      setPendingProposal({
-        summary: finalReply,
-        isResolved: false,
-        suggestedStatus: 'waiting',
-        nextFollowUpIso: new Date(Date.now() + 2 * 86400000).toISOString(),
-        nextFollowUpLabel: 'In 2 days',
-        assistantReply: 'Saved your note! Want me to check back in 2 days, or pick a different time?',
-      });
+      const fallbackResult = localCheckInReply(item, finalReply, userProfile);
+      applyUpdateResult(fallbackResult, finalReply, nowIso);
     } finally {
       setSubmittingReply(false);
     }
@@ -533,7 +542,7 @@ export function FollowUpDrawer({
                 type="text"
                 value={replyText}
                 onChange={(e) => setReplyText(e.target.value)}
-                placeholder="Log an update (e.g. 'Vendor asked for one more day')..."
+                placeholder="Log a conversation update or next step..."
                 className="min-w-0 flex-1 h-11 px-3.5 rounded-xl bg-white dark:bg-[#1A1726] border border-[#E6E1F2] dark:border-[#2C2740] text-sm focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30"
               />
               <button

@@ -67,8 +67,10 @@ export default defineConfig(() => {
             },
           ],
         },
+        // Keep dev service worker disabled so Vite unqueried module files (/src/*.tsx, /src/*.ts, CSS)
+        // are always served fresh during development; standalone PWA precaching runs in production builds.
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

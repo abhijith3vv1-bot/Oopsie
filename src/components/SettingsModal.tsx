@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Bell,
+  BellOff,
   BellRing,
   Check,
   Cloud,
@@ -11,7 +12,6 @@ import {
   Moon,
   Play,
   ShieldCheck,
-  Sparkles,
   Sun,
   Trash2,
   Upload,
@@ -32,6 +32,15 @@ import {
   testAlarm,
   unlockAudio,
 } from '../services/alarm';
+import {
+  disablePushNotifications,
+  enablePushNotifications,
+  getNotificationPermission,
+  isPushEnabled,
+  isPushSupported,
+  sendPushNotification,
+  subscribeToPushState,
+} from '../services/pushNotifications';
 import { exportAllData, parseImportedData } from '../services/storage';
 import { useFirebaseAuth } from '../contexts/FirebaseContext';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -41,7 +50,6 @@ interface SettingsModalProps {
   items: ReminderItem[];
   onSaveProfile: (next: UserProfile) => void;
   onImportBundle: (profile: UserProfile, items: ReminderItem[]) => void;
-  onLoadSampleData?: () => void;
   onRequestResetAll: () => void;
   onOpenSecurityCentre?: () => void;
   onSignedOut?: () => void;
@@ -53,7 +61,6 @@ export function SettingsModal({
   items,
   onSaveProfile,
   onImportBundle,
-  onLoadSampleData,
   onRequestResetAll,
   onOpenSecurityCentre,
   onSignedOut,
@@ -81,21 +88,53 @@ export function SettingsModal({
   );
   const [theme, setTheme] = useState<'light' | 'dark'>(profile.theme);
 
-  const [notifStatus, setNotifStatus] = useState<NotificationPermission | 'unsupported'>(
-    typeof window !== 'undefined' && 'Notification' in window
-      ? Notification.permission
-      : 'unsupported'
+  const [notifStatus, setNotifStatus] = useState<NotificationPermission | 'unsupported'>(() =>
+    getNotificationPermission()
   );
+  const [pushEnabled, setPushEnabledState] = useState<boolean>(() => isPushEnabled());
+  const [isUpdatingPush, setIsUpdatingPush] = useState(false);
   const [testFeedback, setTestFeedback] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const requestNotif = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
-    const res = await Notification.requestPermission();
-    setNotifStatus(res);
+  useEffect(() => {
+    const syncState = () => {
+      setNotifStatus(getNotificationPermission());
+      setPushEnabledState(isPushEnabled());
+    };
+    return subscribeToPushState(syncState);
+  }, []);
+
+  const handleTogglePushNotifications = async () => {
+    if (!isPushSupported() || isUpdatingPush) return;
+    setIsUpdatingPush(true);
+    try {
+      if (notifStatus === 'granted' && pushEnabled) {
+        await disablePushNotifications();
+        setPushEnabledState(false);
+        setNotifStatus(getNotificationPermission());
+        setTestFeedback('Push notifications paused on this device.');
+      } else {
+        const res = await enablePushNotifications();
+        setNotifStatus(res.permission);
+        setPushEnabledState(res.granted && isPushEnabled());
+        if (res.granted) {
+          await sendPushNotification({
+            itemId: 'test-alarm',
+            title: 'Oopsie push notifications enabled',
+            body: 'You will receive system notifications when follow-ups are due.',
+            tag: `oopsie-enabled-${Date.now()}`,
+          });
+          setTestFeedback('Push notifications are active on this device.');
+        } else if (res.error) {
+          setTestFeedback(res.error);
+        }
+      }
+    } finally {
+      setIsUpdatingPush(false);
+    }
   };
 
   const handlePreviewTone = async (toneId: AlarmToneId) => {
@@ -120,11 +159,13 @@ export function SettingsModal({
     parts.push(soundEnabled ? (res.audioOk ? 'sound played' : 'sound muted by browser') : 'sound is off');
     parts.push(res.vibrateSupported ? 'vibration pulsed' : 'vibration unavailable on this device');
     if (res.notificationSent) {
-      parts.push('notification sent');
+      parts.push('push notification sent');
     } else if (res.permission === 'denied') {
-      parts.push('notifications blocked in browser');
+      parts.push('push notifications blocked in browser');
     } else if (res.permission === 'default') {
-      parts.push('enable browser alerts to preview OS banner');
+      parts.push('enable push notifications to preview OS banner');
+    } else if (!pushEnabled) {
+      parts.push('push notifications paused on this device');
     }
     setTestFeedback(`Tested: ${parts.join(' · ')}.`);
   };
@@ -384,7 +425,7 @@ export function SettingsModal({
           <div className="pt-3 border-t border-[#EEEAF8] dark:border-[#2C2740] space-y-4">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-semibold uppercase tracking-wide text-[#7657D5] dark:text-[#B9A7F5]">
-                Alarm &amp; Chime
+                Alarm, Push Notifications &amp; Chime
               </p>
               <button
                 type="button"
@@ -505,34 +546,72 @@ export function SettingsModal({
               </div>
             </div>
 
-            {/* Browser notifications & Test my alarm */}
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={handleTestMyAlarm}
-                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#EAE4FF] hover:bg-[#DDD3FF] dark:bg-[#2B2444] dark:hover:bg-[#372E56] text-[#4C32A8] dark:text-[#EAE4FF] text-xs font-semibold transition-colors"
-              >
-                <BellRing className="w-3.5 h-3.5" />
-                <span>Test my alarm</span>
-              </button>
+            {/* Push notifications & Test my alarm */}
+            <div className="rounded-2xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[#24212B] dark:text-[#F5F3FA]">
+                    Push Notifications
+                  </p>
+                  <p className="text-[11px] text-[#666173] dark:text-[#A7A2B8]">
+                    {notifStatus === 'unsupported'
+                      ? 'Not supported in this browser'
+                      : notifStatus === 'denied'
+                        ? 'Blocked in browser site settings'
+                        : notifStatus === 'granted' && pushEnabled
+                          ? 'Active on this device with Done & Snooze actions'
+                          : notifStatus === 'granted'
+                            ? 'Paused on this device'
+                            : 'Receive OS alerts when follow-ups are due'}
+                  </p>
+                </div>
 
-              {notifStatus !== 'unsupported' && (
+                {notifStatus !== 'unsupported' && (
+                  <button
+                    type="button"
+                    disabled={isUpdatingPush || notifStatus === 'denied'}
+                    onClick={() => void handleTogglePushNotifications()}
+                    className={`min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors disabled:opacity-50 ${
+                      notifStatus === 'granted' && pushEnabled
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60'
+                        : 'bg-[#7657D5] hover:bg-[#6546C4] text-white'
+                    }`}
+                  >
+                    {notifStatus === 'granted' && pushEnabled ? (
+                      <>
+                        <Bell className="w-3.5 h-3.5" />
+                        <span>Push enabled (Pause)</span>
+                      </>
+                    ) : notifStatus === 'granted' ? (
+                      <>
+                        <BellOff className="w-3.5 h-3.5" />
+                        <span>Resume push</span>
+                      </>
+                    ) : (
+                      <>
+                        <Bell className="w-3.5 h-3.5" />
+                        <span>{isUpdatingPush ? 'Enabling...' : 'Enable push'}</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={requestNotif}
-                  className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-[#E6E1F2] dark:border-[#2C2740] text-xs font-medium"
+                  onClick={handleTestMyAlarm}
+                  className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#EAE4FF] hover:bg-[#DDD3FF] dark:bg-[#2B2444] dark:hover:bg-[#372E56] text-[#4C32A8] dark:text-[#EAE4FF] text-xs font-semibold transition-colors"
                 >
-                  <Bell className="w-3.5 h-3.5 text-[#7657D5]" />
-                  <span>
-                    {notifStatus === 'granted' ? 'Browser alerts active' : 'Enable browser alerts'}
-                  </span>
+                  <BellRing className="w-3.5 h-3.5" />
+                  <span>Test alarm &amp; push</span>
                 </button>
-              )}
+              </div>
             </div>
 
             {notifStatus === 'denied' && (
               <p className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-900/60 rounded-xl px-3 py-2 leading-relaxed">
-                Notifications are blocked in your browser. To turn them on, open browser site settings for this page and allow Notifications. Until then, Oopsie still rings in-app and pops up right on screen!
+                Push notifications are blocked in your browser. Open browser site settings for this page and allow Notifications. Until then, Oopsie still rings in-app and pops up right on screen.
               </p>
             )}
 
@@ -545,23 +624,10 @@ export function SettingsModal({
 
           <div className="pt-2 border-t border-[#EEEAF8] dark:border-[#2C2740] space-y-3">
             <p className="text-xs font-medium text-[#666173] dark:text-[#A7A2B8]">
-              Install app, sample data &amp; backup
+              Install app &amp; backup
             </p>
             <div className="flex flex-wrap gap-2">
               <PWAInstallButton />
-              {onLoadSampleData && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onLoadSampleData();
-                    onClose();
-                  }}
-                  className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#EAE4FF]/70 hover:bg-[#EAE4FF] dark:bg-[#2B2444] dark:hover:bg-[#372E56] text-[#4C32A8] dark:text-[#EAE4FF] text-xs font-medium"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  <span>Load sample reminders</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => void handleExport()}

@@ -380,7 +380,7 @@ export function WhatHappenedNextModal({
                   type="text"
                   value={outcomeNote}
                   onChange={(e) => setOutcomeNote(e.target.value)}
-                  placeholder="e.g., Approved 8% discount and signed PO"
+                  placeholder="Write the final outcome or decision"
                   className="w-full h-11 px-3.5 rounded-xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm text-[#24212B] dark:text-[#F5F3FA]"
                 />
               </div>
@@ -537,7 +537,7 @@ export function WhatHappenedNextModal({
                           autoFocus={typeof window !== 'undefined' && window.innerWidth >= 640}
                           value={newConversationNote}
                           onChange={(e) => setNewConversationNote(e.target.value)}
-                          placeholder="e.g., Vendor requested one more day to confirm shipping rates."
+                          placeholder="Summarize what happened in the latest conversation..."
                           className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-sm text-[#24212B] dark:text-[#F5F3FA] resize-none"
                         />
                       </div>
@@ -552,7 +552,7 @@ export function WhatHappenedNextModal({
                           type="text"
                           value={waitingNote}
                           onChange={(e) => setWaitingNote(e.target.value)}
-                          placeholder="Optional quick note (e.g., Sent polite ping on Slack)"
+                          placeholder="Optional quick note about your follow-up..."
                           className="w-full h-11 px-3 rounded-xl bg-white dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-xs text-[#24212B] dark:text-[#F5F3FA]"
                         />
                       </div>

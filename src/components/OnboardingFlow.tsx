@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { ArrowRight, Bell, Check, Moon, Sun, Sparkles, Volume2 } from 'lucide-react';
 import type { ReminderStyle, UserProfile } from '../types/reminder';
 import { playAlarmTone, unlockAudio } from '../services/alarm';
+import { enablePushNotifications, getNotificationPermission } from '../services/pushNotifications';
 import { AssistantOrb } from './AssistantOrb';
 
 interface OnboardingFlowProps {
@@ -17,9 +18,7 @@ export function OnboardingFlow({ initialProfile, onComplete }: OnboardingFlowPro
   const [wakeTime, setWakeTime] = useState(initialProfile.wakeTime);
   const [sleepTime, setSleepTime] = useState(initialProfile.sleepTime);
   const [audioUnlocked, setAudioUnlocked] = useState(Boolean(initialProfile.audioUnlocked));
-  const [notifStatus, setNotifStatus] = useState<string>(
-    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
-  );
+  const [notifStatus, setNotifStatus] = useState<string>(() => getNotificationPermission());
 
   const handleEnableRingAndAlerts = async () => {
     const unlocked = await unlockAudio();
@@ -30,14 +29,8 @@ export function OnboardingFlow({ initialProfile, onComplete }: OnboardingFlowPro
       rampFactor: 1,
     });
 
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      try {
-        const result = await Notification.requestPermission();
-        setNotifStatus(result);
-      } catch {
-        // Ignore unsupported environments
-      }
-    }
+    const pushResult = await enablePushNotifications();
+    setNotifStatus(pushResult.permission);
   };
 
   const handleFinish = () => {
@@ -112,7 +105,7 @@ export function OnboardingFlow({ initialProfile, onComplete }: OnboardingFlowPro
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && name.trim()) setStep(2);
                   }}
-                  placeholder="e.g., Maya"
+                  placeholder="Enter your first name"
                   className="w-full h-12 px-4 rounded-2xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-[#24212B] dark:text-[#F5F3FA] placeholder:text-[#8E899E] focus:outline-none focus:ring-2 focus:ring-[#7657D5]/30 focus:border-[#7657D5]"
                 />
               </div>
@@ -163,7 +156,7 @@ export function OnboardingFlow({ initialProfile, onComplete }: OnboardingFlowPro
                     {reminderStyle === 'gentle' && <Check className="w-4 h-4 text-[#7657D5] dark:text-[#B9A7F5]" />}
                   </div>
                   <p className="text-xs text-[#666173] dark:text-[#A7A2B8] leading-relaxed">
-                    &quot;Hey! What happened with Rahul&apos;s quotation? Want me to check back tomorrow?&quot;
+                    Warm, encouraging check-ins with gentle wording when something needs your attention.
                   </p>
                 </button>
 
@@ -181,7 +174,7 @@ export function OnboardingFlow({ initialProfile, onComplete }: OnboardingFlowPro
                     {reminderStyle === 'firm' && <Check className="w-4 h-4 text-[#7657D5] dark:text-[#B9A7F5]" />}
                   </div>
                   <p className="text-xs text-[#666173] dark:text-[#A7A2B8] leading-relaxed">
-                    &quot;Follow-up due: Rahul quotation. Did he reply, or schedule next check-in?&quot;
+                    Short, clear, direct reminders focused on status, timing, and next steps.
                   </p>
                 </button>
               </div>
@@ -198,12 +191,12 @@ export function OnboardingFlow({ initialProfile, onComplete }: OnboardingFlowPro
                     </span>
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-[#24212B] dark:text-[#F5F3FA]">
-                        Sound &amp; background alerts
+                        Sound &amp; push notifications
                       </p>
                       <p className="text-xs text-[#666173] dark:text-[#A7A2B8]">
                         {audioUnlocked && notifStatus === 'granted'
-                          ? 'Awesome! Sound chimes and alerts are unlocked.'
-                          : 'Browsers pause alarm sounds until you give a quick tap.'}
+                          ? 'Push notifications and sound chimes are enabled.'
+                          : 'Allow sound chimes and push notifications when a follow-up is due.'}
                       </p>
                     </div>
                   </div>
@@ -221,10 +214,10 @@ export function OnboardingFlow({ initialProfile, onComplete }: OnboardingFlowPro
                   {audioUnlocked && notifStatus === 'granted' ? (
                     <>
                       <Check className="w-4 h-4" />
-                      <span>Oopsie can ring for you! (Tap to chime again)</span>
+                      <span>Push alerts &amp; chime ready (Tap to test)</span>
                     </>
                   ) : (
-                    <span>Tap to let Oopsie ring for you</span>
+                    <span>Enable sound &amp; push notifications</span>
                   )}
                 </button>
 

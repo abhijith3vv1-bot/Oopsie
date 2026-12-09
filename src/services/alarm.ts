@@ -1,4 +1,5 @@
 import type { AlarmIntensity, AlarmToneId, UserProfile } from '../types/reminder';
+import { sendPushNotification } from './pushNotifications';
 
 export interface AlarmToneOption {
   id: AlarmToneId;
@@ -337,48 +338,7 @@ export async function showAlarmNotification(params: {
   body: string;
   tag?: string;
 }): Promise<boolean> {
-  if (typeof window === 'undefined' || !('Notification' in window)) return false;
-  if (Notification.permission !== 'granted') return false;
-
-  const options = {
-    body: params.body,
-    icon: '/pwa-192x192.png',
-    badge: '/pwa-192x192.png',
-    tag: params.tag || `oopsie-alarm-${params.itemId}`,
-    renotify: true,
-    vibrate: VIBRATION_GENTLE,
-    data: { itemId: params.itemId },
-    actions: [
-      { action: 'done', title: 'Done' },
-      { action: 'snooze-10', title: 'Snooze 10 min' },
-    ],
-  } as NotificationOptions;
-
-  try {
-    if ('serviceWorker' in navigator) {
-      const reg = await Promise.race([
-        navigator.serviceWorker.ready,
-        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 900)),
-      ]);
-      if (reg && typeof reg.showNotification === 'function') {
-        await reg.showNotification(params.title, options);
-        return true;
-      }
-    }
-  } catch {
-    // Fall back to standard Notification constructor
-  }
-
-  try {
-    new Notification(params.title, {
-      body: params.body,
-      icon: '/pwa-192x192.png',
-      tag: params.tag || `oopsie-alarm-${params.itemId}`,
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  return sendPushNotification(params);
 }
 
 export async function testAlarm(profile: UserProfile): Promise<{
@@ -404,11 +364,12 @@ export async function testAlarm(profile: UserProfile): Promise<{
 
   let notificationSent = false;
   if (permission === 'granted') {
-    notificationSent = await showAlarmNotification({
+    notificationSent = await sendPushNotification({
       itemId: 'test-alarm',
-      title: '🔔 Oopsie alarm test',
-      body: 'Sound, vibration, and background alerts are ready!',
+      title: 'Oopsie push & alarm test',
+      body: 'Sound, vibration, and push notifications are ready.',
       tag: `oopsie-test-${Date.now()}`,
+      ignoreDisabledPref: true,
     });
   }
 

@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertCircle,
   BarChart3,
   Bell,
   BellOff,
@@ -17,6 +18,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  RefreshCw,
   Settings,
   ShieldCheck,
   Sun,
@@ -51,19 +53,23 @@ import {
   upsertContactProfile,
 } from './services/contacts';
 import {
-  getSampleContacts,
-  getSampleReminders,
-  hasSeededSampleData,
-  markSampleDataSeeded,
-} from './services/sampleData';
-import {
-  showAlarmNotification,
   startAlarmLoop,
   startTitleFlash,
   stopAlarmLoop,
   stopTitleFlash,
   unlockAudio,
 } from './services/alarm';
+import {
+  cancelScheduledPush,
+  disablePushNotifications,
+  enablePushNotifications,
+  getNotificationPermission,
+  isPushEnabled,
+  isPushSupported,
+  schedulePushForReminder,
+  sendPushNotification,
+  subscribeToPushState,
+} from './services/pushNotifications';
 import {
   formatDueLabel,
   isOverdue,
@@ -178,8 +184,11 @@ export default function App() {
     loadContactsMap()
   );
   const [cloudSyncedUid, setCloudSyncedUid] = useState<string | null>(null);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [syncRetryNonce, setSyncRetryNonce] = useState(0);
+  const [localVaultHydrated, setLocalVaultHydrated] = useState(false);
   const lastLoggedLoginUidRef = useRef<string | null>(null);
-  const [fatalSyncError, setFatalSyncError] = useState<Error | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [avatarImgError, setAvatarImgError] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AppTab>('home');
@@ -219,6 +228,10 @@ export default function App() {
   } | null>(null);
   const [connectCandidateCount, setConnectCandidateCount] = useState(0);
   const [deniedBannerDismissed, setDeniedBannerDismissed] = useState(false);
+  const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    getNotificationPermission()
+  );
+  const [pushEnabled, setPushEnabled] = useState<boolean>(() => isPushEnabled());
   const [missedItemIds, setMissedItemIds] = useState<string[]>(() => {
     const lastSeen = loadLastSeenAt();
     if (!lastSeen) return [];
@@ -243,31 +256,24 @@ export default function App() {
   const notificationsRef = useRef<HTMLDivElement | null>(null);
 
   const reportSyncError = useCallback((err: unknown) => {
-    const wrapped = err instanceof Error ? err : new Error(String(err));
-    setFatalSyncError(wrapped);
+    const raw = err instanceof Error ? err.message : String(err);
+    console.warn('[Oopsie cloud sync]', raw);
+    setCloudSyncError(
+      raw.includes('Missing or insufficient permissions')
+        ? 'Cloud sync needs a quick refresh — your reminders stay safely saved on this device.'
+        : 'Cloud sync paused temporarily — your changes are saved on this device.'
+    );
   }, []);
 
-  // Seed realistic sample data once for brand-new workspaces after onboarding completes
+  // Sync live push notification preference & browser permission state
   useEffect(() => {
-    if (!profile.onboardingComplete) return;
-    if (user && cloudSyncedUid !== user.uid) return;
-    if (items.length === 0 && !hasSeededSampleData()) {
-      const sampleItems = getSampleReminders();
-      const sampleContacts = getSampleContacts();
-      markSampleDataSeeded();
-      setItems(sampleItems);
-      setContactsMap((prev) => {
-        let next = { ...prev };
-        for (const c of sampleContacts) {
-          next = upsertContactProfile(next, c);
-        }
-        return next;
-      });
-      if (user) {
-        void createCloudReminders(user.uid, user.email, profile, sampleItems).catch(reportSyncError);
-      }
-    }
-  }, [profile, items.length, user, cloudSyncedUid, reportSyncError]);
+    const syncPush = () => {
+      setPushPermission(getNotificationPermission());
+      setPushEnabled(isPushEnabled());
+    };
+    syncPush();
+    return subscribeToPushState(syncPush);
+  }, []);
 
   // Close notification popover on outside click
   useEffect(() => {
@@ -284,20 +290,40 @@ export default function App() {
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [showNotificationsPopover]);
 
-  // Hydrate encrypted local reminders & contacts on initial mount (guest/pre-sync)
+  // Hydrate encrypted local reminders & contacts on initial mount
   useEffect(() => {
     let active = true;
-    void Promise.all([hydrateEncryptedLocalItems(), hydrateEncryptedContactsMap()]).then(
-      ([decryptedItems, decryptedContacts]) => {
+    void Promise.all([hydrateEncryptedLocalItems(), hydrateEncryptedContactsMap()])
+      .then(([decryptedItems, decryptedContacts]) => {
         if (!active) return;
         if (!user && decryptedItems.length > 0) {
           setItems((prev) => (prev.length === 0 ? decryptedItems : prev));
+          const lastSeen = loadLastSeenAt();
+          const lastSeenMs = lastSeen ? new Date(lastSeen).getTime() : NaN;
+          const nowMs = Date.now();
+          if (!Number.isNaN(lastSeenMs) && nowMs - lastSeenMs >= 20000) {
+            const missedIds = decryptedItems
+              .filter((it) => {
+                if (it.status === 'closed') return false;
+                const dueMs = new Date(it.dueAt).getTime();
+                if (Number.isNaN(dueMs)) return false;
+                const notNotifiedSinceDue =
+                  !it.lastNotifiedAt || new Date(it.lastNotifiedAt).getTime() < dueMs;
+                return dueMs > lastSeenMs && dueMs <= nowMs && notNotifiedSinceDue;
+              })
+              .map((it) => it.id);
+            if (missedIds.length > 0) {
+              setMissedItemIds((prev) => (prev.length === 0 ? missedIds : prev));
+            }
+          }
         }
         if (Object.keys(decryptedContacts).length > 0) {
           setContactsMap((prev) => ({ ...decryptedContacts, ...prev }));
         }
-      }
-    );
+      })
+      .finally(() => {
+        if (active) setLocalVaultHydrated(true);
+      });
     return () => {
       active = false;
     };
@@ -312,6 +338,8 @@ export default function App() {
   useEffect(() => {
     if (!user) {
       setCloudSyncedUid(null);
+      setCloudSyncing(false);
+      setCloudSyncError(null);
       setAvatarImgError(false);
       lastLoggedLoginUidRef.current = null;
       return;
@@ -320,6 +348,8 @@ export default function App() {
     let active = true;
     let unsub: (() => void) | null = null;
     setAvatarImgError(false);
+    setCloudSyncing(true);
+    setCloudSyncError(null);
 
     const initCloudWorkspace = async () => {
       try {
@@ -365,24 +395,48 @@ export default function App() {
           }
         }
 
+        const detectedTz = getDefaultProfile().timezone;
+        if (
+          detectedTz &&
+          detectedTz !== 'UTC' &&
+          (!cloudProfile.timezone || cloudProfile.timezone === 'UTC')
+        ) {
+          cloudProfile = { ...cloudProfile, timezone: detectedTz };
+          await upsertCloudProfile(user.uid, user.email, cloudProfile);
+        }
+
         setProfile(cloudProfile);
         unsub = subscribeToUserWorkspace(user.uid, {
           onProfile: (nextProfile) => {
-            if (active) setProfile(nextProfile);
+            if (active) {
+              setProfile(
+                detectedTz &&
+                  detectedTz !== 'UTC' &&
+                  (!nextProfile.timezone || nextProfile.timezone === 'UTC')
+                  ? { ...nextProfile, timezone: detectedTz }
+                  : nextProfile
+              );
+            }
           },
           onItems: (nextItems) => {
             if (active) {
               setItems(nextItems);
               setCloudSyncedUid(user.uid);
+              setCloudSyncing(false);
+              setCloudSyncError(null);
             }
           },
           onError: (err) => {
-            if (active) setFatalSyncError(err);
+            if (active) {
+              setCloudSyncing(false);
+              reportSyncError(err);
+            }
           },
         });
       } catch (err) {
         if (active) {
-          setFatalSyncError(err instanceof Error ? err : new Error(String(err)));
+          setCloudSyncing(false);
+          reportSyncError(err);
         }
       }
     };
@@ -393,7 +447,7 @@ export default function App() {
       active = false;
       if (unsub) unsub();
     };
-  }, [user, registerCurrentDeviceSession, auditEvent]);
+  }, [user, registerCurrentDeviceSession, auditEvent, syncRetryNonce, reportSyncError]);
 
   // Unlock Web Audio silently on first pointer interaction
   useEffect(() => {
@@ -521,7 +575,7 @@ export default function App() {
     setRingCount(1);
     setDuePopupItemId(dueCandidate.id);
     setAssistantMood('oops');
-    void showAlarmNotification({
+    void sendPushNotification({
       itemId: dueCandidate.id,
       title: `Oopsie: ${dueCandidate.title}`,
       body: dueCandidate.person
@@ -607,6 +661,9 @@ export default function App() {
       if (user) {
         void createCloudReminders(user.uid, user.email, profile, created).catch(reportSyncError);
       }
+      for (const createdItem of created) {
+        void schedulePushForReminder(createdItem);
+      }
       return created;
     },
     [user, profile, reportSyncError]
@@ -645,6 +702,7 @@ export default function App() {
       setDuePopupItemId(null);
       setMissedItemIds((prev) => prev.filter((id) => id !== item.id));
       setAssistantMood('idle');
+      void cancelScheduledPush(item.id).then(() => schedulePushForReminder(snoozedItem));
       showToast(`Got it, I'll check back with you (${label.toLowerCase()}).`);
     },
     [showToast, user, reportSyncError]
@@ -684,6 +742,7 @@ export default function App() {
     if (user) {
       void saveCloudReminder(user.uid, droppedItem).catch(reportSyncError);
     }
+    void cancelScheduledPush(item.id);
     setDuePopupItemId(null);
     setAssistantMood('idle');
     showToast('Closed cleanly while keeping your history.');
@@ -694,6 +753,11 @@ export default function App() {
       setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
       if (user) {
         void saveCloudReminder(user.uid, updated).catch(reportSyncError);
+      }
+      if (updated.status === 'closed') {
+        void cancelScheduledPush(updated.id);
+      } else {
+        void cancelScheduledPush(updated.id).then(() => schedulePushForReminder(updated));
       }
       if (closedJustNow) {
         const nextProfile = recordLoopClosed(profile);
@@ -719,6 +783,7 @@ export default function App() {
     if (user) {
       void deleteCloudReminder(user.uid, itemId).catch(reportSyncError);
     }
+    void cancelScheduledPush(itemId);
     setDrawerState(null);
     setWhatHappenedItemId((prev) => (prev === itemId ? null : prev));
     showToast('Reminder removed.');
@@ -726,6 +791,9 @@ export default function App() {
 
   const confirmResetAllData = () => {
     setPendingResetAll(false);
+    for (const it of items) {
+      void cancelScheduledPush(it.id);
+    }
     clearAllData();
     clearLocalContactsVault();
     void purgeAllConnectData();
@@ -734,7 +802,6 @@ export default function App() {
     setContactsMap({});
     setProfile(freshProfile);
     setShowSettings(false);
-    markSampleDataSeeded();
     if (user) {
       void Promise.all([clearCloudReminders(user.uid), clearCloudContacts(user.uid)])
         .then(() => upsertCloudProfile(user.uid, user.email, freshProfile))
@@ -742,32 +809,6 @@ export default function App() {
         .catch(reportSyncError);
     }
     showToast('Workspace cleared.');
-  };
-
-  const handleLoadSampleData = () => {
-    const samples = getSampleReminders();
-    const sampleContacts = getSampleContacts();
-    const existingTitles = new Set(items.map((i) => i.title));
-    const missing = samples.filter((s) => !existingTitles.has(s.title));
-    if (missing.length > 0) {
-      setItems((prev) => [...missing, ...prev]);
-      if (user) {
-        void createCloudReminders(user.uid, user.email, profile, missing).catch(reportSyncError);
-      }
-    }
-    setContactsMap((prev) => {
-      let next = prev;
-      for (const c of sampleContacts) {
-        next = upsertContactProfile(next, c);
-      }
-      return next;
-    });
-    markSampleDataSeeded();
-    showToast(
-      missing.length > 0
-        ? `Loaded ${missing.length} sample follow-ups.`
-        : 'Sample reminders are already loaded.'
-    );
   };
 
   const handleApplyChatUpdate = (
@@ -783,6 +824,7 @@ export default function App() {
       if (user) {
         void deleteCloudReminder(user.uid, target.id).catch(reportSyncError);
       }
+      void cancelScheduledPush(target.id);
       showToast(`Removed "${target.title}".`);
       return null;
     }
@@ -828,7 +870,15 @@ export default function App() {
           {
             id: crypto.randomUUID(),
             type: update.updateType === 'snooze' ? 'snoozed' : 'rescheduled',
-            text: update.noteText || `Moved to ${new Date(nextDue).toLocaleString()}.`,
+            text:
+              update.noteText ||
+              `Moved to ${new Date(nextDue).toLocaleString([], {
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric',
+                hour: 'numeric',
+                minute: '2-digit',
+              })}.`,
             timestamp: nowIso,
           },
         ],
@@ -854,6 +904,11 @@ export default function App() {
     setItems((prev) => prev.map((it) => (it.id === target.id ? updated : it)));
     if (user) {
       void saveCloudReminder(user.uid, updated).catch(reportSyncError);
+    }
+    if (updated.status === 'closed') {
+      void cancelScheduledPush(updated.id);
+    } else {
+      void cancelScheduledPush(updated.id).then(() => schedulePushForReminder(updated));
     }
     return updated;
   };
@@ -1013,10 +1068,6 @@ export default function App() {
     [items, drawerState]
   );
 
-  if (fatalSyncError) {
-    throw fatalSyncError;
-  }
-
   if (!authReady) {
     return (
       <div className="min-h-[100dvh] flex flex-col items-center justify-center gap-3 bg-[#FAF9FC] dark:bg-[#12101A] text-[#24212B] dark:text-[#F5F3FA]">
@@ -1030,17 +1081,6 @@ export default function App() {
 
   if (!user && !guestMode) {
     return <AuthGateCard />;
-  }
-
-  if (user && cloudSyncedUid !== user.uid) {
-    return (
-      <div className="min-h-[100dvh] flex flex-col items-center justify-center gap-3 bg-[#FAF9FC] dark:bg-[#12101A] text-[#24212B] dark:text-[#F5F3FA]">
-        <AssistantOrb mood="thinking" size="lg" />
-        <p className="text-sm font-medium text-[#666173] dark:text-[#A7A2B8]">
-          Syncing your Oopsie workspace...
-        </p>
-      </div>
-    );
   }
 
   if (!profile.onboardingComplete) {
@@ -1386,6 +1426,51 @@ export default function App() {
                           })}
                         </div>
                       )}
+
+                      {isPushSupported() && (
+                        <div className="pt-2.5 border-t border-[#EFEBF7] dark:border-[#2C2740] flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#666173] dark:text-[#A7A2B8]">
+                            {pushPermission === 'denied'
+                              ? 'Push alerts blocked in browser'
+                              : pushPermission === 'granted' && pushEnabled
+                                ? 'Push notifications active'
+                                : 'Push notifications off'}
+                          </span>
+                          {pushPermission !== 'denied' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (pushPermission === 'granted' && pushEnabled) {
+                                  void disablePushNotifications().then(() =>
+                                    showToast('Push notifications paused on this device.')
+                                  );
+                                } else {
+                                  void enablePushNotifications().then((res) => {
+                                    if (res.granted) {
+                                      showToast('Push notifications enabled.');
+                                      void sendPushNotification({
+                                        itemId: 'test-alarm',
+                                        title: 'Oopsie push notifications active',
+                                        body: 'You will receive alerts when follow-ups are due.',
+                                        tag: `oopsie-ready-${Date.now()}`,
+                                      });
+                                    } else if (res.error) {
+                                      showToast(res.error);
+                                    }
+                                  });
+                                }
+                              }}
+                              className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                                pushPermission === 'granted' && pushEnabled
+                                  ? 'bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] text-[#666173] dark:text-[#A7A2B8]'
+                                  : 'bg-[#7657D5] hover:bg-[#6546C4] text-white'
+                              }`}
+                            >
+                              {pushPermission === 'granted' && pushEnabled ? 'Pause push' : 'Enable push'}
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -1436,6 +1521,43 @@ export default function App() {
 
         {/* Main Workspace Container */}
         <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4 sm:pt-7 space-y-5 sm:space-y-6">
+          {/* Non-blocking cloud sync indicator or recoverable sync notice */}
+          {user && cloudSyncing && cloudSyncedUid !== user.uid && !cloudSyncError && (
+            <div className="flex items-center gap-2.5 rounded-2xl bg-[#EAE4FF]/45 dark:bg-[#221D35] border border-[#D5CFE6] dark:border-[#3D3361] px-4 py-2.5 text-xs text-[#4C32A8] dark:text-[#EAE4FF]">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>Syncing your Oopsie cloud workspace...</span>
+            </div>
+          )}
+
+          {cloudSyncError && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 px-4 py-3 text-xs text-amber-900 dark:text-amber-100">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <p className="leading-relaxed">{cloudSyncError}</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {user && (
+                  <button
+                    type="button"
+                    onClick={() => setSyncRetryNonce((n) => n + 1)}
+                    className="min-h-[34px] px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry sync
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCloudSyncError(null)}
+                  aria-label="Dismiss sync notice"
+                  className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-xl text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Gentle banner if browser notifications are denied */}
           {typeof window !== 'undefined' &&
             'Notification' in window &&
@@ -1934,7 +2056,6 @@ export default function App() {
                     .catch(reportSyncError);
                 }
               }}
-              onLoadSampleData={handleLoadSampleData}
               onRequestResetAll={() => setPendingResetAll(true)}
               onOpenSecurityCentre={() => {
                 setShowSettings(false);

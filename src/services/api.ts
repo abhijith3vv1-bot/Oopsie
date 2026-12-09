@@ -26,6 +26,18 @@ export function isClientAiAnalysisPaused(): boolean {
   return clientAiPausedOverride;
 }
 
+function resolveClientTimezone(profileTimezone?: string): string {
+  try {
+    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (browserTz && browserTz !== 'UTC') {
+      return browserTz;
+    }
+    return profileTimezone || browserTz || 'UTC';
+  } catch {
+    return profileTimezone || 'UTC';
+  }
+}
+
 async function getVerifiedAuthHeaders(): Promise<Record<string, string>> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
@@ -125,6 +137,7 @@ export function parseNaturalInput(params: {
   userProfile: UserProfile;
   existingItems?: ReminderItem[];
   conversationHistory?: ChatTurn[];
+  skipOptionsPrompt?: boolean;
 }): Promise<ParseInputResponse> {
   const compactExisting = (params.existingItems || []).slice(0, 25).map((it) => ({
     id: it.id,
@@ -137,13 +150,16 @@ export function parseNaturalInput(params: {
 
   const recentHistory = (params.conversationHistory ?? []).slice(-10);
 
+  const tz = resolveClientTimezone(params.userProfile.timezone);
+
   return postJson<ParseInputResponse>('/api/assistant/parse', {
     input: params.input,
     nowIso: new Date().toISOString(),
-    timezone: params.userProfile.timezone,
-    userProfile: params.userProfile,
+    timezone: tz,
+    userProfile: { ...params.userProfile, timezone: tz },
     existingItems: compactExisting,
     conversationHistory: recentHistory,
+    skipOptionsPrompt: Boolean(params.skipOptionsPrompt),
     aiAnalysisPaused: clientAiPausedOverride,
   });
 }
@@ -165,12 +181,13 @@ export function submitFollowUpUpdate(params: {
   userReply: string;
   userProfile: UserProfile;
 }): Promise<UpdateSummaryResponse> {
+  const tz = resolveClientTimezone(params.userProfile.timezone);
   return postJson<UpdateSummaryResponse>('/api/assistant/update', {
     item: params.item,
     userReply: params.userReply,
     nowIso: new Date().toISOString(),
-    timezone: params.userProfile.timezone,
-    userProfile: params.userProfile,
+    timezone: tz,
+    userProfile: { ...params.userProfile, timezone: tz },
     aiAnalysisPaused: clientAiPausedOverride,
   });
 }
@@ -242,15 +259,16 @@ export function analyzeConnectConversation(params: {
       status: i.status,
     }));
 
+  const tz = resolveClientTimezone(params.userProfile.timezone);
   return postJson<ConversationAnalysisResult>('/api/connect/analyze', {
     rawText: params.rawText,
     platform: params.platform,
     method: params.method,
-    userProfile: params.userProfile,
+    userProfile: { ...params.userProfile, timezone: tz },
     existingPeople: params.existingPeople,
     existingItems: compactItems,
     nowIso: new Date().toISOString(),
-    timezone: params.userProfile.timezone,
+    timezone: tz,
     aiAnalysisPaused: clientAiPausedOverride,
   });
 }

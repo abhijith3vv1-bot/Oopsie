@@ -276,6 +276,164 @@ function docToReminderItem(docId: string, data: Record<string, unknown>): Remind
   };
 }
 
+function hasValidUserProfileSchema(uid: string, data: Record<string, unknown>): boolean {
+  const expectedUid = safeId(uid);
+  const allowedKeys = new Set([
+    'ownerId',
+    'name',
+    'email',
+    'reminderStyle',
+    'wakeTime',
+    'sleepTime',
+    'timezone',
+    'theme',
+    'soundEnabled',
+    'alarmTone',
+    'alarmVolume',
+    'alarmIntensity',
+    'audioUnlocked',
+    'onboardingComplete',
+    'streakDays',
+    'lastClosedDate',
+    'closedCountTotal',
+    'lastBriefingDate',
+    'createdAt',
+    'updatedAt',
+  ]);
+  if (Object.keys(data).some((k) => !allowedKeys.has(k))) return false;
+  return (
+    data.ownerId === expectedUid &&
+    data.createdAt != null &&
+    data.updatedAt != null &&
+    typeof data.name === 'string' &&
+    data.name.length <= 80 &&
+    (data.reminderStyle === 'gentle' || data.reminderStyle === 'firm') &&
+    typeof data.wakeTime === 'string' &&
+    /^\d{2}:\d{2}$/.test(data.wakeTime) &&
+    typeof data.sleepTime === 'string' &&
+    /^\d{2}:\d{2}$/.test(data.sleepTime) &&
+    typeof data.timezone === 'string' &&
+    data.timezone.length >= 1 &&
+    data.timezone.length <= 64 &&
+    (data.theme === 'light' || data.theme === 'dark') &&
+    typeof data.soundEnabled === 'boolean' &&
+    VALID_TONES.has(data.alarmTone as AlarmToneId) &&
+    typeof data.alarmVolume === 'number' &&
+    data.alarmVolume >= 0 &&
+    data.alarmVolume <= 1 &&
+    (data.alarmIntensity === 'gentle' || data.alarmIntensity === 'firm') &&
+    typeof data.onboardingComplete === 'boolean' &&
+    typeof data.streakDays === 'number' &&
+    Number.isInteger(data.streakDays) &&
+    typeof data.closedCountTotal === 'number' &&
+    Number.isInteger(data.closedCountTotal)
+  );
+}
+
+function hasValidReminderSchema(uid: string, reminderId: string, data: Record<string, unknown>): boolean {
+  const expectedUid = safeId(uid);
+  const allowedKeys = new Set([
+    'id',
+    'ownerId',
+    'title',
+    'person',
+    'project',
+    'category',
+    'priority',
+    'dueAt',
+    'status',
+    'followUpRule',
+    'snoozeCount',
+    'lastNotifiedAt',
+    'lastActivityAt',
+    'reminderCreatedAt',
+    'closedAt',
+    'timeline',
+    'createdAt',
+    'updatedAt',
+  ]);
+  if (Object.keys(data).some((k) => !allowedKeys.has(k))) return false;
+  const rule = data.followUpRule as Record<string, unknown> | undefined;
+  return (
+    data.id === reminderId &&
+    data.ownerId === expectedUid &&
+    data.createdAt != null &&
+    typeof data.reminderCreatedAt === 'string' &&
+    typeof data.title === 'string' &&
+    data.title.length >= 1 &&
+    VALID_CATEGORIES.has(data.category as ReminderCategory) &&
+    VALID_PRIORITIES.has(data.priority as ReminderPriority) &&
+    typeof data.dueAt === 'string' &&
+    VALID_STATUSES.has(data.status as ReminderStatus) &&
+    Boolean(rule && typeof rule === 'object' && typeof rule.enabled === 'boolean') &&
+    typeof data.snoozeCount === 'number' &&
+    Number.isInteger(data.snoozeCount) &&
+    typeof data.lastActivityAt === 'string' &&
+    Array.isArray(data.timeline)
+  );
+}
+
+function hasValidSessionSchema(uid: string, sessionId: string, data: Record<string, unknown>): boolean {
+  const allowedKeys = new Set([
+    'id',
+    'ownerId',
+    'deviceLabel',
+    'browserSummary',
+    'revoked',
+    'lastActiveAt',
+    'createdAt',
+    'updatedAt',
+  ]);
+  if (Object.keys(data).some((k) => !allowedKeys.has(k))) return false;
+  return (
+    data.id === sessionId &&
+    data.ownerId === safeId(uid) &&
+    data.createdAt != null &&
+    typeof data.deviceLabel === 'string' &&
+    data.deviceLabel.length >= 1 &&
+    typeof data.browserSummary === 'string' &&
+    typeof data.revoked === 'boolean' &&
+    typeof data.lastActiveAt === 'string'
+  );
+}
+
+function hasValidPrivacySchema(uid: string, data: Record<string, unknown>): boolean {
+  const allowedKeys = new Set([
+    'id',
+    'ownerId',
+    'aiAnalysisPaused',
+    'gmailSyncPaused',
+    'calendarSyncPaused',
+    'keyVersion',
+    'createdAt',
+    'updatedAt',
+  ]);
+  if (Object.keys(data).some((k) => !allowedKeys.has(k))) return false;
+  return (
+    data.id === 'config' &&
+    data.ownerId === safeId(uid) &&
+    data.createdAt != null &&
+    typeof data.aiAnalysisPaused === 'boolean' &&
+    typeof data.gmailSyncPaused === 'boolean' &&
+    typeof data.calendarSyncPaused === 'boolean' &&
+    typeof data.keyVersion === 'number' &&
+    Number.isInteger(data.keyVersion) &&
+    data.keyVersion >= 1
+  );
+}
+
+function hasValidContactSchema(uid: string, contactId: string, data: Record<string, unknown>): boolean {
+  const allowedKeys = new Set(['id', 'ownerId', 'encryptedPayload', 'createdAt', 'updatedAt']);
+  if (Object.keys(data).some((k) => !allowedKeys.has(k))) return false;
+  return (
+    data.id === contactId &&
+    data.ownerId === safeId(uid) &&
+    data.createdAt != null &&
+    typeof data.encryptedPayload === 'string' &&
+    data.encryptedPayload.length >= 2
+  );
+}
+
 export async function ensureUserProfileDoc(
   uid: string,
   email: string | null,
@@ -288,7 +446,22 @@ export async function ensureUserProfileDoc(
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      return docToUserProfile(snap.data() as Record<string, unknown>);
+      const existingData = snap.data() as Record<string, unknown>;
+      const parsedProfile = docToUserProfile(existingData);
+      if (hasValidUserProfileSchema(uid, existingData)) {
+        return parsedProfile;
+      }
+      const repairedProfile: UserProfile = {
+        ...localProfile,
+        ...parsedProfile,
+        name:
+          parsedProfile.name.trim() ||
+          localProfile.name.trim() ||
+          (displayName ? displayName.split(' ')[0] : ''),
+      };
+      await deleteDoc(ref);
+      await setDoc(ref, buildUserProfileWriteData(uid, email, repairedProfile, true));
+      return repairedProfile;
     }
 
     const seededProfile: UserProfile = {
@@ -312,7 +485,13 @@ export async function upsertCloudProfile(
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      await updateDoc(ref, buildUserProfileWriteData(uid, email, profile, false));
+      const existingData = snap.data() as Record<string, unknown>;
+      if (hasValidUserProfileSchema(uid, existingData)) {
+        await updateDoc(ref, buildUserProfileWriteData(uid, email, profile, false));
+      } else {
+        await deleteDoc(ref);
+        await setDoc(ref, buildUserProfileWriteData(uid, email, profile, true));
+      }
     } else {
       await setDoc(ref, buildUserProfileWriteData(uid, email, profile, true));
     }
@@ -381,7 +560,13 @@ export async function saveCloudReminder(
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      await updateDoc(ref, buildReminderWriteData(uid, { ...item, id }, false));
+      const existingData = snap.data() as Record<string, unknown>;
+      if (hasValidReminderSchema(uid, id, existingData)) {
+        await updateDoc(ref, buildReminderWriteData(uid, { ...item, id }, false));
+      } else {
+        await deleteDoc(ref);
+        await setDoc(ref, buildReminderWriteData(uid, { ...item, id }, true));
+      }
     } else {
       await setDoc(ref, buildReminderWriteData(uid, { ...item, id }, true));
     }
@@ -478,12 +663,26 @@ export async function registerOrTouchSession(
     const snap = await getDoc(ref);
     if (snap.exists()) {
       const existingData = snap.data() as Record<string, unknown>;
-      await updateDoc(ref, {
-        revoked: Boolean(existingData.revoked),
-        lastActiveAt: nowIso,
-        browserSummary: browserSummary.slice(0, 160),
-        updatedAt: serverTimestamp(),
-      });
+      if (hasValidSessionSchema(uid, sId, existingData)) {
+        await updateDoc(ref, {
+          revoked: Boolean(existingData.revoked),
+          lastActiveAt: nowIso,
+          browserSummary: browserSummary.slice(0, 160),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await deleteDoc(ref);
+        await setDoc(ref, {
+          id: sId,
+          ownerId: safeId(uid),
+          deviceLabel: (deviceLabel.trim() || 'Web Browser').slice(0, 120),
+          browserSummary: browserSummary.slice(0, 160),
+          revoked: Boolean(existingData.revoked),
+          lastActiveAt: nowIso,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     } else {
       await setDoc(ref, {
         id: sId,
@@ -599,7 +798,7 @@ export async function loadOrCreatePrivacySettings(
     const snap = await getDoc(ref);
     if (snap.exists()) {
       const data = snap.data() as Record<string, unknown>;
-      return {
+      const record: PrivacySettingsRecord = {
         id: 'config',
         ownerId: safeId(uid),
         aiAnalysisPaused: Boolean(data.aiAnalysisPaused),
@@ -608,8 +807,17 @@ export async function loadOrCreatePrivacySettings(
         keyVersion:
           typeof data.keyVersion === 'number' && data.keyVersion >= 1
             ? Math.round(data.keyVersion)
-            : fallbackKeyVersion,
+            : Math.max(1, fallbackKeyVersion),
       };
+      if (!hasValidPrivacySchema(uid, data)) {
+        await deleteDoc(ref);
+        await setDoc(ref, {
+          ...record,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return record;
     }
 
     const initial: PrivacySettingsRecord = {
@@ -651,13 +859,23 @@ export async function updatePrivacySettings(
   const path = `users/${uid}/privacySettings/config`;
   const ref = doc(db, 'users', uid, 'privacySettings', 'config');
   try {
-    await updateDoc(ref, {
-      aiAnalysisPaused: next.aiAnalysisPaused,
-      gmailSyncPaused: next.gmailSyncPaused,
-      calendarSyncPaused: next.calendarSyncPaused,
-      keyVersion: next.keyVersion,
-      updatedAt: serverTimestamp(),
-    });
+    const snap = await getDoc(ref);
+    if (snap.exists() && hasValidPrivacySchema(uid, snap.data() as Record<string, unknown>)) {
+      await updateDoc(ref, {
+        aiAnalysisPaused: next.aiAnalysisPaused,
+        gmailSyncPaused: next.gmailSyncPaused,
+        calendarSyncPaused: next.calendarSyncPaused,
+        keyVersion: next.keyVersion,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      if (snap.exists()) await deleteDoc(ref);
+      await setDoc(ref, {
+        ...next,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     return next;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -740,10 +958,22 @@ export async function syncEncryptedContactToCloud(
     }
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      await updateDoc(ref, {
-        encryptedPayload,
-        updatedAt: serverTimestamp(),
-      });
+      const existingData = snap.data() as Record<string, unknown>;
+      if (hasValidContactSchema(uid, contactId, existingData)) {
+        await updateDoc(ref, {
+          encryptedPayload,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await deleteDoc(ref);
+        await setDoc(ref, {
+          id: contactId,
+          ownerId: safeId(uid),
+          encryptedPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     } else {
       await setDoc(ref, {
         id: contactId,

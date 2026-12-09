@@ -53,6 +53,7 @@ import {
   transcribeConnectAudio,
   validateConnectUploadFile,
 } from '../services/api';
+import { analyzeConversationLocally } from '../services/localNlp';
 import {
   CONNECT_PLATFORMS,
   fetchGmailMessages,
@@ -367,14 +368,18 @@ export function ConnectView({
       setAnalysisError('Please paste, record, upload, or select a conversation first.');
       return;
     }
-    if (!user) {
-      setAnalysisError('Sign in with Google to run AI conversation analysis.');
-      return;
-    }
-    if (privacySettings?.aiAnalysisPaused) {
-      setAnalysisError(
-        'AI analysis is currently paused in your Privacy & Security Centre. Resume it there to analyze conversations.'
-      );
+    if (!user || privacySettings?.aiAnalysisPaused) {
+      setAnalysisError(null);
+      const localResult = analyzeConversationLocally({
+        rawText: trimmed,
+        platform,
+        method,
+        userProfile,
+        existingPeople,
+      });
+      setExternalSourceId(extId);
+      populateReviewFromAnalysis(localResult);
+      onNotifyToast('Analyzed conversation locally on this device.');
       return;
     }
     setIsAnalyzing(true);
@@ -1636,15 +1641,35 @@ export function ConnectView({
             value={rawInputText}
             onChange={(e) => setRawInputText(e.target.value)}
             placeholder={
-              'Paste a WhatsApp chat, call transcript, Instagram DM, or email thread...\nExample: "Rahul: Hey! I will share the updated supplier quotation with you by Friday afternoon."'
+              'Paste a WhatsApp chat, call transcript, Instagram DM, or email thread...'
             }
             className="w-full rounded-2xl border border-[#E6E1F2] dark:border-[#2C2740] bg-[#FAF9FC] dark:bg-[#12101A] px-4 py-3 text-sm text-[#24212B] dark:text-[#F5F3FA] placeholder:text-[#8E889C] focus:outline-none focus:ring-2 focus:ring-[#7657D5]"
           />
 
           {analysisError && (
-            <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
-              {analysisError}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              <span className="font-medium">{analysisError}</span>
+              {rawInputText.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const localResult = analyzeConversationLocally({
+                      rawText: rawInputText.trim(),
+                      platform: selectedPlatform,
+                      method: selectedMethod,
+                      userProfile,
+                      existingPeople,
+                    });
+                    setAnalysisError(null);
+                    populateReviewFromAnalysis(localResult);
+                    onNotifyToast('Analyzed conversation locally on this device.');
+                  }}
+                  className="min-h-[30px] px-2.5 py-1 rounded-lg bg-[#7657D5] hover:bg-[#6546C4] text-white text-[11px] font-semibold whitespace-nowrap shrink-0"
+                >
+                  Analyze on-device
+                </button>
+              )}
+            </div>
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1777,7 +1802,7 @@ export function ConnectView({
                     type="text"
                     value={clarificationAnswer}
                     onChange={(e) => setClarificationAnswer(e.target.value)}
-                    placeholder="Clarify date or who owns this (e.g., Rahul should send it by Friday 4pm)"
+                    placeholder="Clarify date, timing, or who owns the next step..."
                     className="flex-1 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-[#1A1726] px-3 py-2 text-xs text-[#24212B] dark:text-[#F5F3FA] focus:outline-none focus:ring-2 focus:ring-[#7657D5]"
                   />
                   <button

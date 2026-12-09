@@ -33,13 +33,22 @@ export function getDefaultProfile(): UserProfile {
 }
 
 export function loadProfile(): UserProfile {
+  const defaults = getDefaultProfile();
   try {
     const raw = localStorage.getItem(PROFILE_KEY);
-    if (!raw) return getDefaultProfile();
+    if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<UserProfile>;
-    return { ...getDefaultProfile(), ...parsed };
+    const merged = { ...defaults, ...parsed };
+    if (
+      defaults.timezone &&
+      defaults.timezone !== 'UTC' &&
+      (!merged.timezone || merged.timezone === 'UTC')
+    ) {
+      merged.timezone = defaults.timezone;
+    }
+    return merged;
   } catch {
-    return getDefaultProfile();
+    return defaults;
   }
 }
 

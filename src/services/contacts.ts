@@ -1,6 +1,5 @@
 import type { ContactProfile, PersonSummary, ReminderItem } from '../types/reminder';
 import { decryptVaultJson, encryptVaultJson } from './cryptoVault';
-import { getSampleContacts } from './sampleData';
 
 const LEGACY_CONTACTS_STORAGE_KEY = 'oopsie_contacts_v1';
 export const CONTACTS_VAULT_KEY = 'oopsie_contacts_vault_v2';
@@ -20,15 +19,7 @@ export function loadContactsMap(): Record<string, ContactProfile> {
   try {
     const raw = localStorage.getItem(LEGACY_CONTACTS_STORAGE_KEY);
     if (!raw) {
-      // Wait for async encrypted vault hydration before falling back to sample contacts
-      if (localStorage.getItem(CONTACTS_VAULT_KEY)) {
-        return {};
-      }
-      const defaults: Record<string, ContactProfile> = {};
-      for (const c of getSampleContacts()) {
-        defaults[normalizePersonKey(c.name)] = c;
-      }
-      return defaults;
+      return {};
     }
     const parsed = JSON.parse(raw) as Record<string, ContactProfile>;
     return parsed && typeof parsed === 'object' ? parsed : {};

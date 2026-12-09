@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 import type { NextFunction, Request, Response } from "express";
 
 export interface VerifiedAuthUser {
@@ -25,13 +26,18 @@ let cachedCerts: Record<string, string> = {};
 let certsExpiresAtMs = 0;
 
 function readFirebaseProjectId(): string {
-  try {
-    const configPath = path.resolve(process.cwd(), "firebase-applet-config.json");
-    const raw = fs.readFileSync(configPath, "utf8");
-    const parsed = JSON.parse(raw) as { projectId?: string };
-    if (parsed?.projectId) return parsed.projectId;
-  } catch {
-    // Fallback to env if config missing
+  const candidates = [
+    path.resolve(process.cwd(), "firebase-applet-config.json"),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../firebase-applet-config.json"),
+  ];
+  for (const configPath of candidates) {
+    try {
+      const raw = fs.readFileSync(configPath, "utf8");
+      const parsed = JSON.parse(raw) as { projectId?: string };
+      if (parsed?.projectId) return parsed.projectId;
+    } catch {
+      // Try next candidate path
+    }
   }
   return process.env.FIREBASE_PROJECT_ID || "gen-lang-client-0853462519";
 }
@@ -211,22 +217,40 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
 
 export function apiCorsMiddleware(req: Request, res: Response, next: NextFunction): void {
   const origin = req.headers.origin;
-  const host = req.headers.host;
   const allowedOrigins = new Set<string>([
     "http://localhost:3000",
     "http://127.0.0.1:3000",
   ]);
-  if (process.env.APP_URL) {
+
+  const addOriginUrl = (rawUrl?: string) => {
+    if (!rawUrl) return;
     try {
-      allowedOrigins.add(new URL(process.env.APP_URL).origin);
+      const normalized = rawUrl.includes("://") ? rawUrl : `https://${rawUrl}`;
+      allowedOrigins.add(new URL(normalized).origin);
     } catch {
-      // Ignore invalid APP_URL
+      // Ignore malformed origin URL
     }
-  }
-  if (host) {
-    allowedOrigins.add(`https://${host}`);
-    allowedOrigins.add(`http://${host}`);
-  }
+  };
+
+  addOriginUrl(process.env.APP_URL);
+  addOriginUrl(process.env.VERCEL_URL);
+  addOriginUrl(process.env.VERCEL_PROJECT_PRODUCTION_URL);
+
+  const addHostHeader = (rawHost?: string | string[]) => {
+    if (!rawHost) return;
+    const values = Array.isArray(rawHost) ? rawHost : [rawHost];
+    for (const entry of values) {
+      for (const piece of entry.split(",")) {
+        const host = piece.trim();
+        if (!host || /[\s/\\]/.test(host)) continue;
+        allowedOrigins.add(`https://${host}`);
+        allowedOrigins.add(`http://${host}`);
+      }
+    }
+  };
+
+  addHostHeader(req.headers.host);
+  addHostHeader(req.headers["x-forwarded-host"]);
 
   if (origin) {
     if (!allowedOrigins.has(origin)) {
