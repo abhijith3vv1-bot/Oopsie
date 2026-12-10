@@ -46,6 +46,8 @@ interface QuickChatBubble {
   text: string;
   quickOptions?: string[];
   allowCustomDateTimePicker?: boolean;
+  isError?: boolean;
+  lastFailedInput?: string;
 }
 
 function toLocalInputValue(d: Date): string {
@@ -274,24 +276,13 @@ export function AddReminderModal({
       let result: ParseInputResponse;
 
       if (auth.currentUser && !isClientAiAnalysisPaused()) {
-        try {
-          result = await parseNaturalInput({
-            input: trimmed,
-            userProfile,
-            existingItems,
-            conversationHistory: historySnapshot,
-            skipOptionsPrompt: true,
-          });
-        } catch {
-          result = parseReminderInputLocally({
-            input: trimmed,
-            userProfile,
-            existingItems,
-            conversationHistory: historySnapshot,
-            autoCompleteDefaults: false,
-            skipOptionsPrompt: true,
-          });
-        }
+        result = await parseNaturalInput({
+          input: trimmed,
+          userProfile,
+          existingItems,
+          conversationHistory: historySnapshot,
+          skipOptionsPrompt: true,
+        });
       } else {
         result = parseReminderInputLocally({
           input: trimmed,
@@ -304,16 +295,22 @@ export function AddReminderModal({
       }
 
       applyResult(result);
-    } catch {
-      const localFallback = parseReminderInputLocally({
-        input: trimmed,
-        userProfile,
-        existingItems,
-        conversationHistory: historySnapshot,
-        autoCompleteDefaults: false,
-        skipOptionsPrompt: true,
-      });
-      applyResult(localFallback);
+    } catch (err) {
+      const errMsg =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Oopsie could not reach its AI parser right now.';
+      setQuickError(errMsg);
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: errMsg,
+          isError: true,
+          lastFailedInput: trimmed,
+        },
+      ]);
     } finally {
       setParsingQuick(false);
     }
@@ -493,10 +490,47 @@ export function AddReminderModal({
                           className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
                             msg.role === 'user'
                               ? 'bg-[#7657D5] text-white'
-                              : 'bg-white dark:bg-[#1A1726] text-[#24212B] dark:text-[#F5F3FA] border border-[#E6E1F2] dark:border-[#2C2740]'
+                              : msg.isError
+                                ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border border-amber-200 dark:border-amber-800/60'
+                                : 'bg-white dark:bg-[#1A1726] text-[#24212B] dark:text-[#F5F3FA] border border-[#E6E1F2] dark:border-[#2C2740]'
                           }`}
                         >
                           <p>{msg.text}</p>
+
+                          {msg.lastFailedInput && (
+                            <div className="mt-2 flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleQuickChatSubmit(msg.lastFailedInput)}
+                                className="min-h-[34px] px-3 py-1 rounded-lg bg-[#7657D5] hover:bg-[#6546C4] text-white text-xs font-medium"
+                              >
+                                Retry AI
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const localRes = parseReminderInputLocally({
+                                    input: msg.lastFailedInput!,
+                                    userProfile,
+                                    existingItems,
+                                    conversationHistory: activeThread,
+                                    autoCompleteDefaults: true,
+                                    skipOptionsPrompt: true,
+                                  });
+                                  const draft = localRes.items[0];
+                                  if (draft) {
+                                    applyParsedToStructured(draft, msg.lastFailedInput!);
+                                  } else {
+                                    setTitle(msg.lastFailedInput!);
+                                    setMode('structured');
+                                  }
+                                }}
+                                className="min-h-[34px] px-3 py-1 rounded-lg bg-white dark:bg-[#1A1726] border border-[#E6E1F2] dark:border-[#2C2740] text-xs font-medium text-[#24212B] dark:text-[#F5F3FA] hover:border-[#7657D5]"
+                              >
+                                Use detailed form
+                              </button>
+                            </div>
+                          )}
 
                           {isLatest && msg.role === 'assistant' && !parsingQuick && (
                             <>

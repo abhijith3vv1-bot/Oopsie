@@ -38,12 +38,33 @@ function resolveClientTimezone(profileTimezone?: string): string {
   }
 }
 
-async function getVerifiedAuthHeaders(): Promise<Record<string, string>> {
+export class ApiClientError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function getVerifiedAuthHeaders(forceRefresh = false): Promise<Record<string, string>> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
-    throw new Error('Sign in with Google to use Oopsie AI features.');
+    throw new ApiClientError(401, 'AUTH_REQUIRED', 'Please sign in with Google to use Oopsie AI features.');
   }
-  const idToken = await currentUser.getIdToken();
+  let idToken: string;
+  try {
+    idToken = await currentUser.getIdToken(forceRefresh);
+  } catch {
+    throw new ApiClientError(
+      401,
+      'AUTH_INVALID',
+      'Your Google sign-in session could not be refreshed. Please sign in again.'
+    );
+  }
   return {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${idToken}`,
@@ -51,32 +72,107 @@ async function getVerifiedAuthHeaders(): Promise<Record<string, string>> {
   };
 }
 
-async function postJson<T>(url: string, body: unknown, timeoutMs = 40000): Promise<T> {
+function mapNonJsonGatewayError(status: number): ApiClientError {
+  if (status === 504) {
+    return new ApiClientError(
+      504,
+      'NETWORK_TIMEOUT',
+      'The Gemini AI parser timed out while responding. Please tap Retry.'
+    );
+  }
+  if (status === 502 || status === 503) {
+    return new ApiClientError(
+      status,
+      'MODEL_UNAVAILABLE',
+      'Oopsie AI service is temporarily unavailable right now. Please tap Retry in a few seconds.'
+    );
+  }
+  if (status === 404) {
+    return new ApiClientError(
+      404,
+      'ENDPOINT_NOT_FOUND',
+      'The Oopsie AI endpoint could not be found on the server.'
+    );
+  }
+  return new ApiClientError(
+    status,
+    'AI_ERROR',
+    `The AI server returned an unexpected response (${status}). Please tap Retry.`
+  );
+}
+
+async function postJson<T>(url: string, body: unknown, timeoutMs = 35000): Promise<T> {
   const maxAttempts = 2;
+  let forceTokenRefresh = false;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const headers = await getVerifiedAuthHeaders();
+      const headers = await getVerifiedAuthHeaders(forceTokenRefresh);
       const res = await fetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      const data = await res.json().catch(() => ({}));
+
+      const rawText = await res.text().catch(() => '');
+      let data: { error?: string; code?: string } = {};
+      if (rawText.trim()) {
+        try {
+          data = JSON.parse(rawText) as { error?: string; code?: string };
+        } catch {
+          data = {};
+        }
+      }
+
       if (!res.ok) {
-        if (res.status === 503 && data?.code === 'SERVICE_UNAVAILABLE' && attempt === 0) {
-          await new Promise((r) => window.setTimeout(r, 1200));
+        const errCode = typeof data?.code === 'string' ? data.code : '';
+        if (
+          res.status === 401 &&
+          (errCode === 'AUTH_INVALID' || errCode === 'AUTH_REQUIRED') &&
+          attempt === 0 &&
+          auth.currentUser
+        ) {
+          forceTokenRefresh = true;
           continue;
         }
-        throw new Error(data?.error || `Request failed (${res.status})`);
+        if (data?.error) {
+          throw new ApiClientError(res.status, errCode || 'AI_ERROR', data.error);
+        }
+        throw mapNonJsonGatewayError(res.status);
       }
+
+      if (!rawText.trim() || Object.keys(data).length === 0) {
+        throw new ApiClientError(
+          502,
+          'INVALID_AI_RESPONSE',
+          'Oopsie received an empty response from the AI server. Please tap Retry.'
+        );
+      }
+
       return data as T;
     } catch (err) {
+      if (err instanceof ApiClientError) {
+        throw err;
+      }
       if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new Error('Oopsie took a little too long to reply—hit Retry to continue right here.');
+        throw new ApiClientError(
+          504,
+          'NETWORK_TIMEOUT',
+          'The request to the Gemini AI parser timed out. Please tap Retry.'
+        );
+      }
+      if (err instanceof TypeError) {
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        throw new ApiClientError(
+          0,
+          'NETWORK_ERROR',
+          offline
+            ? 'You appear to be offline right now. Reconnect to use AI parsing, or save smartly on-device.'
+            : 'Could not reach Oopsie’s server over the network. Please check your connection and tap Retry.'
+        );
       }
       throw err;
     } finally {
@@ -84,7 +180,7 @@ async function postJson<T>(url: string, body: unknown, timeoutMs = 40000): Promi
     }
   }
 
-  throw new Error('Oopsie could not reach the assistant right now.');
+  throw new ApiClientError(503, 'AI_ERROR', 'Oopsie could not reach the AI parser right now.');
 }
 
 function readHeaderSampleBase64(file: File): Promise<string> {

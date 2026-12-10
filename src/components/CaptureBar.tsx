@@ -328,7 +328,10 @@ export function CaptureBar({
 
       applyParseResult(result, trimmed);
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Something went wrong.';
+      const errMsg =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Oopsie could not reach its AI parser right now.';
       setApiErrorBanner(errMsg);
       setManualTitle(trimmed);
       setMessages((prev) => [
@@ -336,7 +339,7 @@ export function CaptureBar({
         {
           id: crypto.randomUUID(),
           role: 'assistant',
-          text: `Oopsie couldn't reach its AI parser (${errMsg}). You can retry, save smartly on-device, or use Quick fields.`,
+          text: `${errMsg} You can retry, save smartly on-device, or use Quick fields.`,
           timestamp: new Date().toISOString(),
           isError: true,
           lastFailedInput: trimmed,

@@ -234,6 +234,7 @@ export function apiCorsMiddleware(req: Request, res: Response, next: NextFunctio
 
   addOriginUrl(process.env.APP_URL);
   addOriginUrl(process.env.VERCEL_URL);
+  addOriginUrl(process.env.VERCEL_BRANCH_URL);
   addOriginUrl(process.env.VERCEL_PROJECT_PRODUCTION_URL);
 
   const addHostHeader = (rawHost?: string | string[]) => {

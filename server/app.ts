@@ -29,16 +29,70 @@ import {
 
 dotenv.config();
 
-const FAST_MODEL = "gemini-3.1-flash-lite";
+const FAST_MODEL = "gemini-3.5-flash-lite";
 const BRAIN_MODEL = "gemini-4-hydrogen";
+
+type AiErrorCode =
+  | "MISSING_API_KEY"
+  | "INVALID_API_KEY"
+  | "QUOTA_EXCEEDED"
+  | "MODEL_UNAVAILABLE"
+  | "NETWORK_TIMEOUT"
+  | "INVALID_AI_RESPONSE"
+  | "JSON_PARSE_ERROR"
+  | "AI_ERROR";
+
+class AiServiceError extends Error {
+  status: number;
+  code: AiErrorCode;
+  userMessage: string;
+  technicalReason: string;
+  upstreamStatus?: number;
+  model?: string;
+
+  constructor(params: {
+    status: number;
+    code: AiErrorCode;
+    userMessage: string;
+    technicalReason: string;
+    upstreamStatus?: number;
+    model?: string;
+  }) {
+    super(params.userMessage);
+    this.name = "AiServiceError";
+    this.status = params.status;
+    this.code = params.code;
+    this.userMessage = params.userMessage;
+    this.technicalReason = params.technicalReason;
+    this.upstreamStatus = params.upstreamStatus;
+    this.model = params.model;
+  }
+}
+
+function sanitizeTechnicalDetail(raw: string): string {
+  return String(raw || "")
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 400);
+}
 
 let cachedAiClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured in environment secrets.");
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    throw new AiServiceError({
+      status: 503,
+      code: "MISSING_API_KEY",
+      userMessage:
+        "Oopsie's AI parser is not configured yet because GEMINI_API_KEY is missing on the server.",
+      technicalReason: !apiKey
+        ? "process.env.GEMINI_API_KEY is unset or empty."
+        : "process.env.GEMINI_API_KEY is still set to the placeholder value.",
+    });
   }
   if (!cachedAiClient || cachedApiKey !== apiKey) {
     cachedAiClient = new GoogleGenAI({
@@ -91,52 +145,85 @@ function buildPersonaSystemPrompt(profile?: UserProfilePayload): string {
   ].join("\n");
 }
 
-function parseJsonSafe<T>(rawText: string | undefined, fallback: T): T {
-  const cleaned = (rawText ?? "")
+function parseStrictAiJson<T>(
+  response: { text?: string; candidates?: Array<{ finishReason?: string }> },
+  validate: (parsed: unknown) => T | null,
+  contextLabel: string,
+  modelUsed?: string
+): T {
+  const finishReason = response?.candidates?.[0]?.finishReason;
+  const cleaned = (response?.text ?? "")
     .trim()
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/i, "")
     .replace(/```\s*$/i, "")
     .trim();
-  if (!cleaned) return fallback;
-  try {
-    const parsed = JSON.parse(cleaned) as Record<string, unknown> | null;
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      fallback &&
-      typeof fallback === "object" &&
-      !Array.isArray(fallback)
-    ) {
-      const merged: Record<string, unknown> = { ...(fallback as Record<string, unknown>) };
-      for (const [key, value] of Object.entries(parsed)) {
-        const defaultValue = merged[key];
-        if (Array.isArray(defaultValue)) {
-          merged[key] = Array.isArray(value) ? value : defaultValue;
-        } else if (value !== undefined && value !== null) {
-          merged[key] = value;
-        }
-      }
-      return merged as T;
-    }
-    return (parsed as T) ?? fallback;
-  } catch {
-    return fallback;
-  }
-}
 
-const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+  if (!cleaned) {
+    throw new AiServiceError({
+      status: 502,
+      code: "INVALID_AI_RESPONSE",
+      userMessage:
+        "Oopsie received an empty or blocked response from the AI parser. Please try rephrasing or tap Retry.",
+      technicalReason: `Empty model output in ${contextLabel} (finishReason=${finishReason || "unknown"})`,
+      model: modelUsed,
+    });
+  }
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(cleaned);
+  } catch (err) {
+    const parseMsg = err instanceof Error ? err.message : String(err);
+    throw new AiServiceError({
+      status: 502,
+      code: "JSON_PARSE_ERROR",
+      userMessage:
+        "Oopsie received an unreadable response format from the AI parser. Please tap Retry.",
+      technicalReason: `JSON.parse failed in ${contextLabel}: ${parseMsg}; preview=${sanitizeTechnicalDetail(cleaned.slice(0, 140))}`,
+      model: modelUsed,
+    });
+  }
+
+  const validated = validate(parsedRaw);
+  if (validated === null) {
+    throw new AiServiceError({
+      status: 502,
+      code: "INVALID_AI_RESPONSE",
+      userMessage:
+        "Oopsie received an incomplete structure from the AI parser. Please tap Retry or clarify your message.",
+      technicalReason: `Schema validation failed on parsed JSON in ${contextLabel} (finishReason=${finishReason || "STOP"})`,
+      model: modelUsed,
+    });
+  }
+
+  return validated;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function extractGeminiErrorDetails(err: unknown): { code: number; message: string } {
+function extractGeminiErrorDetails(err: unknown): {
+  code: number;
+  statusText?: string;
+  message: string;
+  model?: string;
+} {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const statusFromErr =
-    typeof err === "object" && err !== null && "status" in err && typeof (err as { status: unknown }).status === "number"
+    typeof err === "object" &&
+    err !== null &&
+    "status" in err &&
+    typeof (err as { status: unknown }).status === "number"
       ? (err as { status: number }).status
+      : undefined;
+  const modelFromErr =
+    typeof err === "object" &&
+    err !== null &&
+    "model" in err &&
+    typeof (err as { model: unknown }).model === "string"
+      ? (err as { model: string }).model
       : undefined;
 
   const jsonStart = rawMessage.indexOf("{");
@@ -147,29 +234,199 @@ function extractGeminiErrorDetails(err: unknown): { code: number; message: strin
       };
       const code = parsed.error?.code ?? statusFromErr ?? 500;
       const msg = parsed.error?.message || rawMessage;
-      return { code, message: msg };
+      return { code, statusText: parsed.error?.status, message: msg, model: modelFromErr };
     } catch {
       // Fall back to string inspection
     }
   }
 
   let code = statusFromErr ?? 500;
-  if (rawMessage.includes("GEMINI_API_KEY")) code = 503;
-  else if (rawMessage.includes("API_KEY_INVALID") || rawMessage.includes("PERMISSION_DENIED") || rawMessage.includes("403")) code = 403;
-  else if (rawMessage.includes("429") || rawMessage.includes("RESOURCE_EXHAUSTED")) code = 429;
-  else if (rawMessage.includes("503") || rawMessage.includes("UNAVAILABLE") || rawMessage.includes("high demand") || rawMessage.includes("timed out")) code = 503;
-  else if (rawMessage.includes("404") || rawMessage.includes("NOT_FOUND")) code = 404;
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes("gemini_api_key")) code = 503;
+  else if (
+    lower.includes("api_key_invalid") ||
+    lower.includes("api key not valid") ||
+    lower.includes("api key expired") ||
+    lower.includes("permission_denied")
+  ) {
+    code = 403;
+  } else if (
+    lower.includes("resource_exhausted") ||
+    lower.includes("quota") ||
+    lower.includes("429")
+  ) {
+    code = 429;
+  } else if (
+    lower.includes("timed out") ||
+    lower.includes("etimedout") ||
+    lower.includes("aborterror") ||
+    lower.includes("timeout")
+  ) {
+    code = 504;
+  } else if (lower.includes("404") || lower.includes("not_found")) {
+    code = 404;
+  } else if (
+    lower.includes("503") ||
+    lower.includes("unavailable") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded")
+  ) {
+    code = 503;
+  }
 
-  return { code, message: rawMessage };
+  return { code, message: rawMessage, model: modelFromErr };
 }
 
-function isTransientGeminiError(err: unknown): boolean {
-  const { code, message } = extractGeminiErrorDetails(err);
-  if (message.includes("GEMINI_API_KEY")) return false;
-  if (code === 400 || code === 401 || code === 403 || code === 404) return false;
-  if (TRANSIENT_STATUS_CODES.has(code)) return true;
+function classifyUpstreamGeminiError(err: unknown, contextLabel: string): AiServiceError {
+  if (err instanceof AiServiceError) {
+    return err;
+  }
+
+  const { code, statusText, message, model } = extractGeminiErrorDetails(err);
   const lower = message.toLowerCase();
+  const statusUpper = (statusText || "").toUpperCase();
+  const reason = sanitizeTechnicalDetail(`${statusUpper ? `${statusUpper}: ` : ""}${message}`);
+
+  if (lower.includes("gemini_api_key")) {
+    return new AiServiceError({
+      status: 503,
+      code: "MISSING_API_KEY",
+      userMessage:
+        "Oopsie's AI parser is not configured yet because GEMINI_API_KEY is missing on the server.",
+      technicalReason: reason,
+      upstreamStatus: code,
+      model,
+    });
+  }
+
+  if (
+    lower.includes("api_key_invalid") ||
+    lower.includes("api key not valid") ||
+    lower.includes("api key expired") ||
+    lower.includes("permission_denied") ||
+    statusUpper === "PERMISSION_DENIED" ||
+    statusUpper === "UNAUTHENTICATED" ||
+    code === 401 ||
+    code === 403 ||
+    (code === 400 && lower.includes("api key"))
+  ) {
+    return new AiServiceError({
+      status: 403,
+      code: "INVALID_API_KEY",
+      userMessage:
+        "The server's Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY.",
+      technicalReason: reason,
+      upstreamStatus: code,
+      model,
+    });
+  }
+
+  if (
+    code === 429 ||
+    statusUpper === "RESOURCE_EXHAUSTED" ||
+    lower.includes("quota") ||
+    lower.includes("rate limit")
+  ) {
+    return new AiServiceError({
+      status: 429,
+      code: "QUOTA_EXCEEDED",
+      userMessage:
+        "Oopsie hit the Gemini API quota limit right now. Please wait a moment or check your Gemini API quota and billing.",
+      technicalReason: reason,
+      upstreamStatus: code,
+      model,
+    });
+  }
+
+  if (
+    code === 504 ||
+    lower.includes("timed out") ||
+    lower.includes("etimedout") ||
+    lower.includes("econnreset") ||
+    lower.includes("aborterror") ||
+    lower.includes("network timeout")
+  ) {
+    return new AiServiceError({
+      status: 504,
+      code: "NETWORK_TIMEOUT",
+      userMessage:
+        "The Gemini AI parser took too long to respond (network timeout). Please check your connection and tap Retry.",
+      technicalReason: reason,
+      upstreamStatus: code,
+      model,
+    });
+  }
+
+  if (
+    code === 404 ||
+    code === 503 ||
+    statusUpper === "NOT_FOUND" ||
+    statusUpper === "UNAVAILABLE" ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded") ||
+    lower.includes("unavailable") ||
+    (lower.includes("model") && lower.includes("not found"))
+  ) {
+    return new AiServiceError({
+      status: 503,
+      code: "MODEL_UNAVAILABLE",
+      userMessage:
+        code === 404
+          ? "The configured Gemini AI model is currently unavailable or unsupported. Please try again shortly."
+          : "Gemini AI is experiencing temporary high demand right now. Please tap Retry in a few seconds.",
+      technicalReason: reason,
+      upstreamStatus: code,
+      model,
+    });
+  }
+
+  if (lower.includes("fetch failed") || lower.includes("enotfound") || lower.includes("econnrefused")) {
+    return new AiServiceError({
+      status: 502,
+      code: "NETWORK_TIMEOUT",
+      userMessage:
+        "Oopsie couldn't connect to the Gemini API service over the network. Please tap Retry.",
+      technicalReason: reason,
+      upstreamStatus: code,
+      model,
+    });
+  }
+
+  return new AiServiceError({
+    status: 502,
+    code: "AI_ERROR",
+    userMessage: `Oopsie couldn't complete the AI ${contextLabel} request right now. Please tap Retry.`,
+    technicalReason: reason,
+    upstreamStatus: code,
+    model,
+  });
+}
+
+function isModelRetryableError(err: unknown): boolean {
+  if (err instanceof AiServiceError) {
+    return err.code === "MODEL_UNAVAILABLE" || err.code === "NETWORK_TIMEOUT";
+  }
+  const { code, statusText, message } = extractGeminiErrorDetails(err);
+  const lower = message.toLowerCase();
+  const statusUpper = (statusText || "").toUpperCase();
+  if (
+    lower.includes("gemini_api_key") ||
+    lower.includes("api_key_invalid") ||
+    lower.includes("api key") ||
+    code === 400 ||
+    code === 401 ||
+    code === 403 ||
+    code === 429 ||
+    statusUpper === "RESOURCE_EXHAUSTED"
+  ) {
+    return false;
+  }
   return (
+    code === 404 ||
+    code === 500 ||
+    code === 502 ||
+    code === 503 ||
+    code === 504 ||
     lower.includes("high demand") ||
     lower.includes("unavailable") ||
     lower.includes("overloaded") ||
@@ -179,11 +436,29 @@ function isTransientGeminiError(err: unknown): boolean {
   );
 }
 
-function withAttemptTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+function withAttemptTimeout<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  model: string
+): Promise<T> {
+  const controller = new AbortController();
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error("Upstream model request timed out"));
+      controller.abort();
+      reject(
+        new AiServiceError({
+          status: 504,
+          code: "NETWORK_TIMEOUT",
+          userMessage:
+            "The Gemini AI parser took too long to respond (network timeout). Please tap Retry.",
+          technicalReason: `Upstream Gemini generateContent exceeded ${ms}ms timeout.`,
+          upstreamStatus: 504,
+          model,
+        })
+      );
     }, ms);
+
+    const promise = run(controller.signal);
     promise.then(
       (val) => {
         clearTimeout(timer);
@@ -191,6 +466,13 @@ function withAttemptTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
       },
       (err) => {
         clearTimeout(timer);
+        if (err && typeof err === "object" && !("model" in err)) {
+          try {
+            (err as { model?: string }).model = model;
+          } catch {
+            // Ignore read-only errors
+          }
+        }
         reject(err);
       }
     );
@@ -208,97 +490,73 @@ async function withModelFallback(
 ) {
   const primaryModel = params.preferFast === false ? BRAIN_MODEL : FAST_MODEL;
   const secondaryModel = primaryModel === FAST_MODEL ? BRAIN_MODEL : FAST_MODEL;
-  const attemptOrder = [primaryModel, secondaryModel, secondaryModel];
-  const deadlineMs = Date.now() + 18000;
+  const attemptOrder = [primaryModel, secondaryModel, FAST_MODEL];
+  const isVercel = Boolean(process.env.VERCEL);
+  const deadlineMs = Date.now() + (isVercel ? 9000 : 20000);
 
   let lastError: unknown;
+  let modelUsed = primaryModel;
+
   for (let i = 0; i < attemptOrder.length; i++) {
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs <= 1200) break;
 
     const model = attemptOrder[i];
-    const thinkingLevel = model === FAST_MODEL ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
-    const attemptTimeoutMs = Math.min(6500, remainingMs);
+    modelUsed = model;
+    const thinkingLevel =
+      model === "gemini-3.5-flash-lite" ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
+    const remainingAttempts = attemptOrder.length - i;
+    const attemptTimeoutMs =
+      remainingAttempts === 1
+        ? remainingMs
+        : Math.min(
+            isVercel ? (i === 0 ? 4200 : 2600) : i === 0 ? 9000 : 6000,
+            Math.max(2000, remainingMs - 1400)
+          );
 
     try {
-      return await withAttemptTimeout(
-        ai.models.generateContent({
-          model,
-          contents: params.contents,
-          config: {
-            systemInstruction: params.systemInstruction,
-            thinkingConfig: { thinkingLevel },
-            responseMimeType: "application/json",
-            responseSchema: params.responseSchema,
-          },
-        }),
-        attemptTimeoutMs
+      const response = await withAttemptTimeout(
+        (abortSignal) =>
+          ai.models.generateContent({
+            model,
+            contents: params.contents,
+            config: {
+              abortSignal,
+              systemInstruction: params.systemInstruction,
+              thinkingConfig: { thinkingLevel },
+              responseMimeType: "application/json",
+              responseSchema: params.responseSchema,
+            },
+          }),
+        attemptTimeoutMs,
+        model
       );
+      return { response, modelUsed };
     } catch (err) {
       lastError = err;
-      if (!isTransientGeminiError(err) || i === attemptOrder.length - 1) {
+      if (!isModelRetryableError(err) || i === attemptOrder.length - 1) {
         throw err;
       }
-      const backoffMs = Math.min(
-        Math.max(200, deadlineMs - Date.now() - 1500),
-        Math.round(450 * Math.pow(1.8, i) + Math.random() * 200)
-      );
-      if (backoffMs > 0) {
+      const nextRemaining = deadlineMs - Date.now();
+      const backoffMs = Math.min(300, Math.max(0, nextRemaining - 2000));
+      if (backoffMs > 50) {
         await sleep(backoffMs);
       }
     }
   }
 
-  throw lastError;
+  throw lastError || new Error(`All configured models failed (last=${modelUsed})`);
 }
 
 function handleGeminiError(res: Response, err: unknown, contextLabel: string): void {
-  const { code, message } = extractGeminiErrorDetails(err);
-  console.error(`[Gemini API error - ${contextLabel}] status=${code}`);
+  const classified = classifyUpstreamGeminiError(err, contextLabel);
+  console.error(
+    `[Gemini API error - ${contextLabel}] code=${classified.code} httpStatus=${classified.status} upstreamStatus=${classified.upstreamStatus ?? "n/a"} model=${classified.model ?? "n/a"} reason="${classified.technicalReason}"`
+  );
 
-  if (message.includes("GEMINI_API_KEY")) {
-    res.status(503).json({
-      error: "GEMINI_API_KEY is not configured in Settings > Secrets.",
-      code: "MISSING_API_KEY",
-    });
-    return;
-  }
-
-  if (code === 403 || code === 400) {
-    res.status(code).json({
-      error: "The Gemini API key could not be verified. Please check it in Settings > Secrets.",
-      code: "AUTH_ERROR",
-    });
-    return;
-  }
-
-  if (code === 429) {
-    res.status(429).json({
-      error: "Oopsie is getting a lot of requests right now—please wait a moment and try again.",
-      code: "RATE_LIMITED",
-    });
-    return;
-  }
-
-  if (code === 503) {
-    res.status(503).json({
-      error: "Oopsie's AI brain is experiencing a brief traffic spike—please tap Retry in a few seconds.",
-      code: "SERVICE_UNAVAILABLE",
-    });
-    return;
-  }
-
-  if (code === 404) {
-    res.status(404).json({
-      error: "The configured AI model was not found.",
-      code: "MODEL_NOT_FOUND",
-    });
-    return;
-  }
-
-  res.status(500).json({
-    error: "Oopsie couldn't reach its smart parser right now. Please try again.",
-    code: "AI_ERROR",
+  res.status(classified.status).json({
+    error: classified.userMessage,
+    code: classified.code,
   });
 }
 
@@ -458,8 +716,14 @@ function extractDateTimeSignal(text: string, nowIso: string, timeZone: string) {
   const nowParts = getZonedParts(nowDate, timeZone);
   const lower = text.toLowerCase();
 
+  let hasDay = false;
+  let targetYear = nowParts.year;
+  let targetMonth = nowParts.month;
+  let targetDay = nowParts.day;
+  let dayLabel: string | null = null;
+
   const relMatch = lower.match(
-    /\bin\s+(?:(\d+)|(an?|one|half\s+an?))\s*(min|mins|minute|minutes|hr|hrs|hour|hours|day|days)\b/
+    /\b(?:in|after)\s+(?:(\d+)|(an?|one|half\s+an?))\s*(min|mins|minute|minutes|hr|hrs|hour|hours|day|days|week|weeks)\b/
   );
   if (relMatch) {
     const rawNum = relMatch[1];
@@ -470,25 +734,35 @@ function extractDateTimeSignal(text: string, nowIso: string, timeZone: string) {
         ? 0.5
         : 1;
     const unit = relMatch[3];
-    let deltaMs = amount * 60000;
-    if (unit.startsWith("hr") || unit.startsWith("hour")) deltaMs = amount * 3600000;
-    if (unit.startsWith("day")) deltaMs = amount * 86400000;
-    const dueAtIso = new Date(nowDate.getTime() + deltaMs).toISOString();
-    return {
-      hasDay: true,
-      hasTime: true,
-      isRelative: true,
-      dayLabel: null as string | null,
-      timeLabel: null as string | null,
-      dueAtIso,
-    };
+    if (unit.startsWith("day") || unit.startsWith("week")) {
+      const deltaDays = unit.startsWith("week") ? Math.round(amount * 7) : Math.round(amount);
+      const nextDate = new Date(
+        Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + deltaDays, 12, 0, 0)
+      );
+      hasDay = true;
+      targetYear = nextDate.getUTCFullYear();
+      targetMonth = nextDate.getUTCMonth() + 1;
+      targetDay = nextDate.getUTCDate();
+      dayLabel =
+        deltaDays === 1
+          ? "Tomorrow"
+          : deltaDays === 7
+            ? "Next week"
+            : `In ${deltaDays} days`;
+    } else {
+      let deltaMs = amount * 60000;
+      if (unit.startsWith("hr") || unit.startsWith("hour")) deltaMs = amount * 3600000;
+      const dueAtIso = new Date(nowDate.getTime() + deltaMs).toISOString();
+      return {
+        hasDay: true,
+        hasTime: true,
+        isRelative: true,
+        dayLabel: null as string | null,
+        timeLabel: null as string | null,
+        dueAtIso,
+      };
+    }
   }
-
-  let hasDay = false;
-  let targetYear = nowParts.year;
-  let targetMonth = nowParts.month;
-  let targetDay = nowParts.day;
-  let dayLabel: string | null = null;
 
   const addDays = (y: number, m: number, d: number, delta: number) => {
     const dt = new Date(Date.UTC(y, m - 1, d + delta, 12, 0, 0));
@@ -518,64 +792,66 @@ function extractDateTimeSignal(text: string, nowIso: string, timeZone: string) {
     /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:,?\s*(\d{4}))?\b/
   );
 
-  if (isoDateMatch) {
-    hasDay = true;
-    targetYear = Number(isoDateMatch[1]);
-    targetMonth = Number(isoDateMatch[2]);
-    targetDay = Number(isoDateMatch[3]);
-    dayLabel = `${targetYear}-${String(targetMonth).padStart(2, "0")}-${String(targetDay).padStart(2, "0")}`;
-  } else if (dmyMatch) {
-    hasDay = true;
-    targetDay = Number(dmyMatch[1]);
-    targetMonth = Number(dmyMatch[2]);
-    targetYear = Number(dmyMatch[3]);
-    dayLabel = `${targetYear}-${String(targetMonth).padStart(2, "0")}-${String(targetDay).padStart(2, "0")}`;
-  } else if (monthDayMatch) {
-    hasDay = true;
-    targetMonth = MONTHS[monthDayMatch[1]];
-    targetDay = Number(monthDayMatch[2]);
-    targetYear = monthDayMatch[3] ? Number(monthDayMatch[3]) : nowParts.year;
-    dayLabel = monthDayMatch[0].replace(/\b\w/g, (c) => c.toUpperCase());
-  } else if (/\bday after tomorrow\b/.test(lower)) {
-    hasDay = true;
-    const next = addDays(nowParts.year, nowParts.month, nowParts.day, 2);
-    targetYear = next.year;
-    targetMonth = next.month;
-    targetDay = next.day;
-    dayLabel = "Day after tomorrow";
-  } else if (/\btoday\b|\btonight\b|\bthis evening\b|\bthis afternoon\b|\bthis morning\b/.test(lower)) {
-    hasDay = true;
-    dayLabel = /\btonight\b/.test(lower) ? "Tonight" : "Today";
-  } else if (/\btomorrow\b|\btmrw\b|\btommorow\b/.test(lower)) {
-    hasDay = true;
-    const next = addDays(nowParts.year, nowParts.month, nowParts.day, 1);
-    targetYear = next.year;
-    targetMonth = next.month;
-    targetDay = next.day;
-    dayLabel = "Tomorrow";
-  } else if (/\bnext week\b/.test(lower)) {
-    hasDay = true;
-    const next = addDays(nowParts.year, nowParts.month, nowParts.day, 7);
-    targetYear = next.year;
-    targetMonth = next.month;
-    targetDay = next.day;
-    dayLabel = "Next week";
-  } else {
-    const wdMatch = lower.match(
-      /\b(?:(this|next)\s+)?(sunday|sun|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat)\b/
-    );
-    if (wdMatch) {
+  if (!hasDay) {
+    if (isoDateMatch) {
       hasDay = true;
-      const targetWd = WEEKDAYS[wdMatch[2]];
-      const currentWdIdx = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(nowParts.weekday);
-      let diff = (targetWd - Math.max(0, currentWdIdx) + 7) % 7;
-      if (diff === 0 && wdMatch[1] === "next") diff = 7;
-      if (diff === 0 && !wdMatch[1]) diff = 7;
-      const next = addDays(nowParts.year, nowParts.month, nowParts.day, diff);
+      targetYear = Number(isoDateMatch[1]);
+      targetMonth = Number(isoDateMatch[2]);
+      targetDay = Number(isoDateMatch[3]);
+      dayLabel = `${targetYear}-${String(targetMonth).padStart(2, "0")}-${String(targetDay).padStart(2, "0")}`;
+    } else if (dmyMatch) {
+      hasDay = true;
+      targetDay = Number(dmyMatch[1]);
+      targetMonth = Number(dmyMatch[2]);
+      targetYear = Number(dmyMatch[3]);
+      dayLabel = `${targetYear}-${String(targetMonth).padStart(2, "0")}-${String(targetDay).padStart(2, "0")}`;
+    } else if (monthDayMatch) {
+      hasDay = true;
+      targetMonth = MONTHS[monthDayMatch[1]];
+      targetDay = Number(monthDayMatch[2]);
+      targetYear = monthDayMatch[3] ? Number(monthDayMatch[3]) : nowParts.year;
+      dayLabel = monthDayMatch[0].replace(/\b\w/g, (c) => c.toUpperCase());
+    } else if (/\bday after tomorrow\b/.test(lower)) {
+      hasDay = true;
+      const next = addDays(nowParts.year, nowParts.month, nowParts.day, 2);
       targetYear = next.year;
       targetMonth = next.month;
       targetDay = next.day;
-      dayLabel = wdMatch[2].replace(/\b\w/g, (c) => c.toUpperCase());
+      dayLabel = "Day after tomorrow";
+    } else if (/\btoday\b|\btonight\b|\bthis evening\b|\bthis afternoon\b|\bthis morning\b/.test(lower)) {
+      hasDay = true;
+      dayLabel = /\btonight\b/.test(lower) ? "Tonight" : "Today";
+    } else if (/\btomorrow\b|\btmrw\b|\btommorow\b/.test(lower)) {
+      hasDay = true;
+      const next = addDays(nowParts.year, nowParts.month, nowParts.day, 1);
+      targetYear = next.year;
+      targetMonth = next.month;
+      targetDay = next.day;
+      dayLabel = "Tomorrow";
+    } else if (/\bnext week\b/.test(lower)) {
+      hasDay = true;
+      const next = addDays(nowParts.year, nowParts.month, nowParts.day, 7);
+      targetYear = next.year;
+      targetMonth = next.month;
+      targetDay = next.day;
+      dayLabel = "Next week";
+    } else {
+      const wdMatch = lower.match(
+        /\b(?:(this|next)\s+)?(sunday|sun|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat)\b/
+      );
+      if (wdMatch) {
+        hasDay = true;
+        const targetWd = WEEKDAYS[wdMatch[2]];
+        const currentWdIdx = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(nowParts.weekday);
+        let diff = (targetWd - Math.max(0, currentWdIdx) + 7) % 7;
+        if (diff === 0 && wdMatch[1] === "next") diff = 7;
+        if (diff === 0 && !wdMatch[1]) diff = 7;
+        const next = addDays(nowParts.year, nowParts.month, nowParts.day, diff);
+        targetYear = next.year;
+        targetMonth = next.month;
+        targetDay = next.day;
+        dayLabel = wdMatch[2].replace(/\b\w/g, (c) => c.toUpperCase());
+      }
     }
   }
 
@@ -728,7 +1004,7 @@ function extractCleanReminderTask(userTexts: string[]): {
         /\b(?:day after tomorrow|next week|today|tonight|tomorrow|tmrw|(?:(?:this|next|on|by)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun))\s*(?:at\s*)?(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?|am|pm|mp|ma)|noon|midnight|morning|afternoon|evening)?/gi,
         ""
       )
-      .replace(/\bin\s+(?:\d+|an?|one|half\s+an?)\s*(?:min|mins|minute|minutes|hr|hrs|hour|hours|day|days)\b/gi, "")
+      .replace(/\b(?:in|after)\s+(?:\d+|an?|one|half\s+an?)\s*(?:min|mins|minute|minutes|hr|hrs|hour|hours|day|days|week|weeks)\b/gi, "")
       .replace(/\b(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?|am|pm|mp|ma)\b/gi, "")
       .replace(/(?:^|[^0-9:])([01]?\d|2[0-3]):([0-5]\d)(?![0-9])/g, "")
       .replace(/^(?:please\s+|hey\s+oopsie[,!]?\s*|oopsie[,!]?\s*)+/i, "")
@@ -1030,7 +1306,8 @@ function resolveConversationParseFallback(params: {
 
   if (bestDayTime.hasDay && !bestDayTime.hasTime) {
     const dLabel = bestDayTime.dayLabel || "that day";
-    const q = `Got ${dLabel}! What time on ${dLabel} should Oopsie remind you about "${title}"?`;
+    const prepDay = /^in\s+/i.test(dLabel) ? dLabel.toLowerCase() : `on ${dLabel}`;
+    const q = `Got it (${dLabel})! What time ${prepDay} should Oopsie remind you about "${title}"?`;
     return {
       action: "clarify",
       needsClarification: true,
@@ -1138,7 +1415,15 @@ export function createApiApp() {
   app.disable("x-powered-by");
   app.set("trust proxy", true);
   app.use(securityHeadersMiddleware);
-  app.use(express.json({ limit: "15mb" }));
+  const jsonParser = express.json({ limit: "15mb" });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    // Vercel Node functions sometimes pre-populate req.body and end the stream before Express runs.
+    if (req.body !== undefined && typeof req.body === "object" && req.body !== null) {
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
 
   // Graceful 400 response for malformed JSON payloads
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
@@ -1444,7 +1729,7 @@ export function createApiApp() {
         `Keep assistantReply and clarifyingQuestion warm, conversational, and concise (1-2 sentences).`,
       ].join("\n");
 
-      const response = await withModelFallback(ai, {
+      const { response, modelUsed } = await withModelFallback(ai, {
         contents: prompt,
         systemInstruction: buildPersonaSystemPrompt(userProfile),
         preferFast: true,
@@ -1513,7 +1798,15 @@ export function createApiApp() {
                     required: ["enabled"],
                   },
                 },
-                required: ["title", "category", "priority", "dueAtIso", "needsFollowUp", "initialStatus", "followUpRule"],
+                required: [
+                  "title",
+                  "category",
+                  "priority",
+                  "dueAtIso",
+                  "needsFollowUp",
+                  "initialStatus",
+                  "followUpRule",
+                ],
               },
             },
           },
@@ -1529,17 +1822,69 @@ export function createApiApp() {
         },
       });
 
-      const parsed = parseJsonSafe(response.text, {
-        action: "chitchat",
-        needsClarification: false,
-        clarifyingQuestion: null as string | null,
-        quickOptions: [] as string[],
-        allowCustomDateTimePicker: false,
-        assistantReply: "Got it — could you say a tiny bit more about what you'd like me to do?",
-        citedItemIds: [] as string[],
-        itemUpdate: null as unknown,
-        items: [] as Array<Record<string, unknown>>,
-      });
+      const VALID_ACTIONS = new Set(["create", "clarify", "update_item", "answer_query", "chitchat"]);
+      const VALID_CATS = new Set(["Work", "Personal", "Finance", "Health", "Errands", "Social"]);
+      const VALID_PRIOS = new Set(["low", "medium", "high"]);
+      const VALID_STATUSES = new Set(["needs_action", "waiting"]);
+
+      interface ParsedAssistantResponse {
+        action: "create" | "clarify" | "update_item" | "answer_query" | "chitchat";
+        needsClarification: boolean;
+        clarifyingQuestion: string | null;
+        quickOptions: string[];
+        allowCustomDateTimePicker: boolean;
+        assistantReply: string;
+        citedItemIds: string[];
+        itemUpdate: {
+          targetItemId?: string;
+          updateType?: string;
+          newDueAtIso?: string | null;
+          noteText?: string | null;
+        } | null;
+        items: Array<Record<string, unknown>>;
+      }
+
+      const parsed = parseStrictAiJson<ParsedAssistantResponse>(
+        response,
+        (raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+          const obj = raw as Record<string, unknown>;
+          if (typeof obj.action !== "string" || !VALID_ACTIONS.has(obj.action)) return null;
+          const reply =
+            typeof obj.assistantReply === "string" ? obj.assistantReply.trim() : "";
+          const clar =
+            typeof obj.clarifyingQuestion === "string" ? obj.clarifyingQuestion.trim() : null;
+          if (!reply && !clar) return null;
+          if (obj.action === "create" && (!Array.isArray(obj.items) || obj.items.length === 0)) {
+            return null;
+          }
+          return {
+            action: obj.action as ParsedAssistantResponse["action"],
+            needsClarification: Boolean(obj.needsClarification),
+            clarifyingQuestion: clar,
+            quickOptions: Array.isArray(obj.quickOptions)
+              ? obj.quickOptions.filter((q): q is string => typeof q === "string" && q.trim().length > 0).slice(0, 6)
+              : [],
+            allowCustomDateTimePicker: Boolean(obj.allowCustomDateTimePicker),
+            assistantReply: reply || clar || "",
+            citedItemIds: Array.isArray(obj.citedItemIds)
+              ? obj.citedItemIds.filter((id): id is string => typeof id === "string")
+              : [],
+            itemUpdate:
+              obj.itemUpdate && typeof obj.itemUpdate === "object" && !Array.isArray(obj.itemUpdate)
+                ? (obj.itemUpdate as ParsedAssistantResponse["itemUpdate"])
+                : null,
+            items: Array.isArray(obj.items)
+              ? obj.items.filter(
+                  (it): it is Record<string, unknown> =>
+                    Boolean(it && typeof it === "object" && !Array.isArray(it))
+                )
+              : [],
+          };
+        },
+        "parse",
+        modelUsed
+      );
 
       const latestSignal = extractDateTimeSignal(input, resolvedNowIso, resolvedTimezone);
       const activeThreadTurns = (() => {
@@ -1565,12 +1910,12 @@ export function createApiApp() {
       const combinedSig = extractDateTimeSignal(threadUserText, resolvedNowIso, resolvedTimezone);
       const threadHasTimeSignal =
         combinedSig.hasTime ||
-        /\b(at\s+\d|\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?|am|pm|mp|ma)|:\d{2}|morning|afternoon|evening|tonight|noon|midnight|in\s+(?:\d+|an?|one|half\s+an?)\s*(?:min|hr|hour|day)|quarter\s+past|half\s+past|breakfast|lunch|dinner)\b/i.test(
+        /\b(at\s+\d|\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?|am|pm|mp|ma)|:\d{2}|morning|afternoon|evening|tonight|noon|midnight|in\s+(?:\d+|an?|one|half\s+an?)\s*(?:min|hr|hour)|after\s+(?:\d+|an?|one|half\s+an?)\s*(?:min|hr|hour)|quarter\s+past|half\s+past|breakfast|lunch|dinner)\b/i.test(
           threadUserText
         );
       const threadHasDaySignal =
         combinedSig.hasDay ||
-        /\b(today|tonight|tomorrow|tmrw|day after tomorrow|next week|this week|weekend|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thu|friday|fri|saturday|sat|sunday|sun|in\s+(?:\d+|an?|one|half\s+an?)\s*(?:min|hr|hour|day)|next\s+month|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|(?:\d{1,2})(?:st|nd|rd|th))\b/i.test(
+        /\b(today|tonight|tomorrow|tmrw|day after tomorrow|next week|this week|weekend|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thu|friday|fri|saturday|sat|sunday|sun|(?:in|after)\s+(?:\d+|an?|one|half\s+an?)\s*(?:min|hr|hour|day|week)|next\s+month|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|(?:\d{1,2})(?:st|nd|rd|th))\b/i.test(
           threadUserText
         );
 
@@ -1588,8 +1933,7 @@ export function createApiApp() {
           )
       );
 
-      const modelBrokenCreate =
-        parsed.action === "create" && (!Array.isArray(parsed.items) || parsed.items.length === 0);
+      // Guardrails on valid AI responses: ensure missing day/time always asks the user instead of silently guessing
       const modelGuessedMissingDateTime =
         parsed.action === "create" && (!threadHasDaySignal || !threadHasTimeSignal);
       const modelReaskedDayTimeAfterUserGaveIt =
@@ -1614,7 +1958,6 @@ export function createApiApp() {
         (assistantAskedOptionsInThread || latestOptions.optionsExplicit);
 
       if (
-        modelBrokenCreate ||
         modelGuessedMissingDateTime ||
         modelReaskedDayTimeAfterUserGaveIt ||
         modelAskedOptionsWhenSkipped ||
@@ -1634,21 +1977,83 @@ export function createApiApp() {
         return;
       }
 
-      parsed.citedItemIds = Array.isArray(parsed.citedItemIds)
-        ? parsed.citedItemIds.filter((id) => typeof id === "string" && allowedExistingIds.has(id))
-        : [];
+      parsed.citedItemIds = parsed.citedItemIds.filter((id) => allowedExistingIds.has(id));
 
-      if (parsed.action === "create" && Array.isArray(parsed.items)) {
+      if (parsed.action === "create") {
         const singleSignal = parsed.items.length === 1 ? combinedSig : undefined;
         let correctedDueCount = 0;
-        parsed.items = parsed.items.map((item) => {
-          const rec = { ...item } as Record<string, unknown>;
-          const rawDue = typeof rec.dueAtIso === "string" ? rec.dueAtIso : null;
-          const norm = normalizeModelIsoToZone(rawDue, resolvedTimezone, singleSignal);
-          if (norm.iso) {
-            rec.dueAtIso = norm.iso;
-            if (norm.corrected) correctedDueCount += 1;
+        const normalizedItems: Array<Record<string, unknown>> = [];
+
+        for (const item of parsed.items) {
+          const title = typeof item.title === "string" ? item.title.trim().slice(0, 280) : "";
+          if (!title) {
+            throw new AiServiceError({
+              status: 502,
+              code: "INVALID_AI_RESPONSE",
+              userMessage:
+                "Oopsie couldn't extract a clear reminder title from the AI response. Please tap Retry.",
+              technicalReason: "AI returned create item with empty title.",
+              model: modelUsed,
+            });
           }
+
+          const rawDue = typeof item.dueAtIso === "string" ? item.dueAtIso : null;
+          const norm = normalizeModelIsoToZone(rawDue, resolvedTimezone, singleSignal);
+          if (!norm.iso || Number.isNaN(new Date(norm.iso).getTime())) {
+            throw new AiServiceError({
+              status: 502,
+              code: "INVALID_AI_RESPONSE",
+              userMessage:
+                "Oopsie received an invalid date/time from the AI parser. Please clarify when or tap Retry.",
+              technicalReason: `Invalid dueAtIso from model: ${sanitizeTechnicalDetail(String(rawDue || ""))}`,
+              model: modelUsed,
+            });
+          }
+          if (norm.corrected) correctedDueCount += 1;
+
+          const existingRule =
+            item.followUpRule && typeof item.followUpRule === "object" && !Array.isArray(item.followUpRule)
+              ? (item.followUpRule as Record<string, unknown>)
+              : {};
+          const rawInterval =
+            typeof existingRule.intervalDays === "number" && Number.isFinite(existingRule.intervalDays)
+              ? Math.max(0, Math.min(3650, existingRule.intervalDays))
+              : null;
+
+          const rec: Record<string, unknown> = {
+            title,
+            person:
+              typeof item.person === "string" && item.person.trim()
+                ? item.person.trim().slice(0, 120)
+                : null,
+            project:
+              typeof item.project === "string" && item.project.trim()
+                ? item.project.trim().slice(0, 120)
+                : null,
+            category:
+              typeof item.category === "string" && VALID_CATS.has(item.category)
+                ? item.category
+                : "Personal",
+            priority:
+              typeof item.priority === "string" && VALID_PRIOS.has(item.priority)
+                ? item.priority
+                : "medium",
+            dueAtIso: norm.iso,
+            needsFollowUp: Boolean(item.needsFollowUp),
+            initialStatus:
+              typeof item.initialStatus === "string" && VALID_STATUSES.has(item.initialStatus)
+                ? item.initialStatus
+                : "needs_action",
+            followUpRule: {
+              enabled: Boolean(existingRule.enabled),
+              intervalDays: rawInterval,
+              description:
+                typeof existingRule.description === "string" && existingRule.description.trim()
+                  ? existingRule.description.trim().slice(0, 200)
+                  : null,
+            },
+          };
+
           if (parsed.items.length === 1 && threadOptions.optionsExplicit) {
             if (threadOptions.priority === "high" || threadOptions.priority === "low") {
               rec.priority = threadOptions.priority;
@@ -1662,26 +2067,24 @@ export function createApiApp() {
               };
             } else if (threadOptions.followUpEnabled) {
               rec.needsFollowUp = true;
-              const existingRule =
-                rec.followUpRule && typeof rec.followUpRule === "object"
-                  ? (rec.followUpRule as Record<string, unknown>)
-                  : {};
+              const currentRule = rec.followUpRule as {
+                intervalDays: number | null;
+                description: string | null;
+              };
               rec.followUpRule = {
                 enabled: true,
-                intervalDays:
-                  typeof existingRule.intervalDays === "number" ? existingRule.intervalDays : null,
-                description:
-                  typeof existingRule.description === "string" && existingRule.description
-                    ? existingRule.description
-                    : "Check in after reminder triggers",
+                intervalDays: currentRule.intervalDays,
+                description: currentRule.description || "Check in after reminder triggers",
               };
             }
           }
-          return rec;
-        });
+          normalizedItems.push(rec);
+        }
+
+        parsed.items = normalizedItems;
         if (correctedDueCount > 0 && parsed.items.length === 1) {
-          const itemTitle = String((parsed.items[0] as { title?: string }).title || "reminder");
-          const itemDue = String((parsed.items[0] as { dueAtIso?: string }).dueAtIso || "");
+          const itemTitle = String(parsed.items[0].title || "reminder");
+          const itemDue = String(parsed.items[0].dueAtIso || "");
           if (itemDue) {
             parsed.assistantReply = `No oops this time — Oopsie saved "${itemTitle}" for ${formatFriendlyDateTime(itemDue, resolvedTimezone)}.`;
           }
@@ -1693,12 +2096,7 @@ export function createApiApp() {
         typeof parsed.itemUpdate === "object" &&
         "targetItemId" in parsed.itemUpdate
       ) {
-        const upd = parsed.itemUpdate as {
-          targetItemId?: string;
-          updateType?: string;
-          newDueAtIso?: string | null;
-          noteText?: string | null;
-        };
+        const upd = parsed.itemUpdate;
         const targetId = String(upd.targetItemId || "");
         if (!allowedExistingIds.has(targetId)) {
           parsed.itemUpdate = null;
@@ -1726,20 +2124,6 @@ export function createApiApp() {
 
       res.json(parsed);
     } catch (err) {
-      if (isTransientGeminiError(err)) {
-        res.json(
-          resolveConversationParseFallback({
-            input,
-            conversationHistory,
-            nowIso: resolvedNowIso,
-            timezone: resolvedTimezone,
-            userProfile,
-            skipOptionsPrompt: Boolean(skipOptionsPrompt),
-            existingItems,
-          })
-        );
-        return;
-      }
       handleGeminiError(res, err, "parse");
     }
   });
@@ -1778,7 +2162,7 @@ export function createApiApp() {
         `Also provide 3 short quick-reply button suggestions (3-6 words each) the user could tap (e.g. "All done, closed!", "Waiting on their reply", "Need to check again later").`,
       ].join("\n");
 
-      const response = await withModelFallback(ai, {
+      const { response, modelUsed } = await withModelFallback(ai, {
         contents: prompt,
         systemInstruction: buildPersonaSystemPrompt(userProfile),
         preferFast: true,
@@ -1795,10 +2179,22 @@ export function createApiApp() {
         },
       });
 
-      const parsed = parseJsonSafe(response.text, {
-        question: `How did "${item.title}" go?`,
-        quickReplies: ["All done, close it", "Waiting on reply", "Check again tomorrow"],
-      });
+      const parsed = parseStrictAiJson(
+        response,
+        (raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+          const obj = raw as Record<string, unknown>;
+          if (typeof obj.question !== "string" || !obj.question.trim()) return null;
+          return {
+            question: obj.question.trim(),
+            quickReplies: Array.isArray(obj.quickReplies)
+              ? obj.quickReplies.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+              : ["All done, close it", "Waiting on reply", "Check again tomorrow"],
+          };
+        },
+        "checkin",
+        modelUsed
+      );
       res.json(parsed);
     } catch (err) {
       handleGeminiError(res, err, "checkin");
@@ -1850,7 +2246,7 @@ export function createApiApp() {
         `5. assistantReply: Warm 1-2 sentence response. If resolved, celebrate the small win naturally ("Nice, that's one less thing on your mind 🙌"). If open, ask warmly if they want that proposed check-in ("Got it. Want me to check back Friday morning?").`,
       ].join("\n");
 
-      const response = await withModelFallback(ai, {
+      const { response, modelUsed } = await withModelFallback(ai, {
         contents: prompt,
         systemInstruction: buildPersonaSystemPrompt(userProfile),
         preferFast: true,
@@ -1871,14 +2267,31 @@ export function createApiApp() {
         },
       });
 
-      const parsed = parseJsonSafe(response.text, {
-        summary: userReply,
-        isResolved: false,
-        suggestedStatus: "waiting",
-        nextFollowUpIso: null as string | null,
-        nextFollowUpLabel: null as string | null,
-        assistantReply: "Got it, I saved that update for you.",
-      });
+      const parsed = parseStrictAiJson(
+        response,
+        (raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+          const obj = raw as Record<string, unknown>;
+          if (typeof obj.summary !== "string" || !obj.summary.trim()) return null;
+          if (typeof obj.assistantReply !== "string" || !obj.assistantReply.trim()) return null;
+          return {
+            summary: obj.summary.trim(),
+            isResolved: Boolean(obj.isResolved),
+            suggestedStatus:
+              obj.suggestedStatus === "closed" ||
+              obj.suggestedStatus === "needs_action" ||
+              obj.suggestedStatus === "waiting"
+                ? obj.suggestedStatus
+                : "waiting",
+            nextFollowUpIso: typeof obj.nextFollowUpIso === "string" ? obj.nextFollowUpIso : null,
+            nextFollowUpLabel:
+              typeof obj.nextFollowUpLabel === "string" ? obj.nextFollowUpLabel : null,
+            assistantReply: obj.assistantReply.trim(),
+          };
+        },
+        "update",
+        modelUsed
+      );
       if (!parsed.isResolved && parsed.nextFollowUpIso) {
         const replySig = extractDateTimeSignal(userReply, safeNowIso, resolvedTz);
         const norm = normalizeModelIsoToZone(parsed.nextFollowUpIso, resolvedTz, replySig);
@@ -1892,53 +2305,6 @@ export function createApiApp() {
       }
       res.json(parsed);
     } catch (err) {
-      if (isTransientGeminiError(err)) {
-        const { item, userReply, nowIso, timezone, userProfile } = req.body as {
-          item?: { title?: string; person?: string | null; followUpRule?: { intervalDays?: number | null } };
-          userReply?: string;
-          nowIso?: string;
-          timezone?: string;
-          userProfile?: UserProfilePayload;
-        };
-        const trimmed = String(userReply || "").trim();
-        const lower = trimmed.toLowerCase();
-        const resolvedTz = timezone || userProfile?.timezone || "UTC";
-        const safeNowIso = nowIso || new Date().toISOString();
-        const isResolved = /\b(all done|done|closed|close it|finished|completed|paid|resolved|sorted|received|got it|dropped|cancel)\b/i.test(lower);
-        if (isResolved) {
-          res.json({
-            summary: trimmed || "Marked as resolved.",
-            isResolved: true,
-            suggestedStatus: "closed",
-            nextFollowUpIso: null,
-            nextFollowUpLabel: null,
-            assistantReply: "Nice, that's wrapped up and closed!",
-          });
-          return;
-        }
-        const sig = extractDateTimeSignal(trimmed, safeNowIso, resolvedTz);
-        let nextIso = sig.dueAtIso;
-        if (!nextIso && sig.hasDay) {
-          nextIso = extractDateTimeSignal(`${sig.dayLabel} at 9:30 AM`, safeNowIso, resolvedTz).dueAtIso;
-        }
-        if (!nextIso) {
-          const days = item?.followUpRule?.intervalDays && item.followUpRule.intervalDays > 0
-            ? item.followUpRule.intervalDays
-            : 2;
-          nextIso = new Date(new Date(safeNowIso).getTime() + days * 86400000).toISOString();
-        }
-        const friendly = formatFriendlyDateTime(nextIso, resolvedTz);
-        const waiting = Boolean(item?.person) || /\bwaiting|reply|promised|asked for|replied\b/i.test(lower);
-        res.json({
-          summary: trimmed,
-          isResolved: false,
-          suggestedStatus: waiting ? "waiting" : "needs_action",
-          nextFollowUpIso: nextIso,
-          nextFollowUpLabel: friendly,
-          assistantReply: `Got it—saved your update. Want me to check back ${friendly}?`,
-        });
-        return;
-      }
       handleGeminiError(res, err, "update");
     }
   });
@@ -2012,7 +2378,7 @@ export function createApiApp() {
         `- Optionally include one short suggestedAction (or null).`,
       ].join("\n");
 
-      const response = await withModelFallback(ai, {
+      const { response, modelUsed } = await withModelFallback(ai, {
         contents: prompt,
         systemInstruction: buildPersonaSystemPrompt(userProfile),
         preferFast: true,
@@ -2030,93 +2396,26 @@ export function createApiApp() {
         },
       });
 
-      const parsed = parseJsonSafe(response.text, {
-        answer: "I checked your notes, though I couldn't find a clear match.",
-        citedItemIds: [] as string[],
-        suggestedAction: null as string | null,
-      });
-      parsed.citedItemIds = Array.isArray(parsed.citedItemIds)
-        ? parsed.citedItemIds.filter((id) => typeof id === "string" && allowedIds.has(id))
-        : [];
+      const parsed = parseStrictAiJson(
+        response,
+        (raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+          const obj = raw as Record<string, unknown>;
+          if (typeof obj.answer !== "string" || !obj.answer.trim()) return null;
+          return {
+            answer: obj.answer.trim(),
+            citedItemIds: Array.isArray(obj.citedItemIds)
+              ? obj.citedItemIds.filter((id): id is string => typeof id === "string" && allowedIds.has(id))
+              : [],
+            suggestedAction:
+              typeof obj.suggestedAction === "string" ? obj.suggestedAction : null,
+          };
+        },
+        "brain",
+        modelUsed
+      );
       res.json(parsed);
     } catch (err) {
-      if (isTransientGeminiError(err)) {
-        const stopWords = new Set([
-          "what", "did", "does", "do", "told", "tell", "say", "said", "me", "my",
-          "in", "to", "the", "a", "an", "of", "for", "with", "about", "on", "is",
-          "are", "was", "were", "previous", "last", "latest", "update", "updates",
-          "reminder", "reminders", "remember", "oopsie", "show", "everything",
-          "from", "have", "added", "things", "anything", "something", "waiting",
-        ]);
-        const lowerQ = queryText.toLowerCase();
-        const tokens = lowerQ
-          .replace(/[^a-z0-9\s]/g, " ")
-          .split(/\s+/)
-          .filter((w) => w.length >= 2 && !stopWords.has(w));
-
-        const nowMs = nowIso ? new Date(nowIso).getTime() : Date.now();
-        let matches: typeof memoryItems = [];
-
-        if (lowerQ.includes("overdue")) {
-          matches = memoryItems.filter(
-            (it) => it.status !== "closed" && new Date(it.dueAt).getTime() < nowMs
-          );
-        } else if (lowerQ.includes("waiting")) {
-          matches = memoryItems.filter(
-            (it) => it.status === "waiting" || (it.status !== "closed" && Boolean(it.person))
-          );
-        } else if (tokens.length > 0) {
-          const scored = memoryItems
-            .map((it) => {
-              const haystack = [
-                it.title,
-                it.person || "",
-                it.project || "",
-                it.category,
-                ...(it.timeline || []).map((t) => t.text),
-              ]
-                .join(" ")
-                .toLowerCase();
-
-              let score = 0;
-              for (const tok of tokens) {
-                if (haystack.includes(tok)) {
-                  score += 3;
-                } else if (tok.length >= 4 && haystack.includes(tok.slice(0, 4))) {
-                  score += 1;
-                }
-              }
-              return { it, score };
-            })
-            .filter((entry) => entry.score > 0)
-            .sort((a, b) => b.score - a.score);
-          matches = scored.slice(0, 5).map((s) => s.it);
-        } else {
-          matches = memoryItems.filter((it) => it.status !== "closed").slice(0, 5);
-        }
-
-        if (matches.length > 0) {
-          const summaries = matches.slice(0, 3).map((m) => {
-            const notes = [...(m.timeline || [])].reverse();
-            const bestNote =
-              notes.find((t) => t.type === "user_update" || t.type === "ai_summary") ||
-              notes.find((t) => t.type === "checkin_asked" || t.type === "created") ||
-              notes[0];
-            const personPart = m.person ? ` (${m.person})` : "";
-            return bestNote
-              ? `• "${m.title}"${personPart}: "${bestNote.text}"`
-              : `• "${m.title}"${personPart} (${m.status.replace("_", " ")})`;
-          });
-
-          res.json({
-            answer: `Oopsie's smart summary is having a quick traffic breather, so I pulled this straight from your saved notes:\n\n${summaries.join("\n")}`,
-            citedItemIds: matches.map((m) => m.id),
-            suggestedAction: "Tap a saved item below to view the full timeline or add another update.",
-          });
-          return;
-        }
-      }
-
       handleGeminiError(res, err, "brain");
     }
   });
@@ -2159,7 +2458,7 @@ export function createApiApp() {
         `   - draftMessage: a short, polite, ready-to-copy message to send that person (e.g. "Hey Anil, just checking in on the proposal—any update when you get a chance?")`,
       ].join("\n");
 
-      const response = await withModelFallback(ai, {
+      const { response, modelUsed } = await withModelFallback(ai, {
         contents: prompt,
         systemInstruction: buildPersonaSystemPrompt(userProfile),
         preferFast: true,
@@ -2186,14 +2485,28 @@ export function createApiApp() {
         },
       });
 
-      const parsed = parseJsonSafe(response.text, {
-        greetingHeadline: "Hey there",
-        summaryText: "Here's what's on your radar today.",
-        nudges: [] as Array<{ itemId: string; person: string | null; reason: string; draftMessage: string }>,
-      });
-      parsed.nudges = Array.isArray(parsed.nudges)
-        ? parsed.nudges.filter((n) => n && typeof n.itemId === "string" && allowedIds.has(n.itemId))
-        : [];
+      const parsed = parseStrictAiJson(
+        response,
+        (raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+          const obj = raw as Record<string, unknown>;
+          if (typeof obj.greetingHeadline !== "string" || typeof obj.summaryText !== "string") {
+            return null;
+          }
+          const nudges = Array.isArray(obj.nudges)
+            ? (obj.nudges as Array<{ itemId: string; person: string | null; reason: string; draftMessage: string }>).filter(
+                (n) => n && typeof n.itemId === "string" && allowedIds.has(n.itemId)
+              )
+            : [];
+          return {
+            greetingHeadline: obj.greetingHeadline,
+            summaryText: obj.summaryText,
+            nudges,
+          };
+        },
+        "briefing",
+        modelUsed
+      );
       res.json(parsed);
     } catch (err) {
       handleGeminiError(res, err, "briefing");
@@ -2215,7 +2528,7 @@ export function createApiApp() {
         `Write a gentle, zero-guilt 1-2 sentence message asking if it's still relevant, or if they'd like to push it to next week or drop it.`,
       ].join("\n");
 
-      const response = await withModelFallback(ai, {
+      const { response, modelUsed } = await withModelFallback(ai, {
         contents: prompt,
         systemInstruction: buildPersonaSystemPrompt(userProfile),
         preferFast: true,
@@ -2229,10 +2542,23 @@ export function createApiApp() {
         },
       });
 
-      const parsed = parseJsonSafe(response.text, {
-        message: "You've snoozed this a few times—still relevant, or should we push it to next week?",
-        suggestRescheduleNextWeekLabel: "Next week",
-      });
+      const parsed = parseStrictAiJson(
+        response,
+        (raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+          const obj = raw as Record<string, unknown>;
+          if (typeof obj.message !== "string" || !obj.message.trim()) return null;
+          return {
+            message: obj.message.trim(),
+            suggestRescheduleNextWeekLabel:
+              typeof obj.suggestRescheduleNextWeekLabel === "string"
+                ? obj.suggestRescheduleNextWeekLabel
+                : "Next week",
+          };
+        },
+        "snooze-check",
+        modelUsed
+      );
       res.json(parsed);
     } catch (err) {
       handleGeminiError(res, err, "snooze-check");
@@ -2291,29 +2617,33 @@ export function createApiApp() {
 
       const ai = getAiClient();
       const response = await withAttemptTimeout(
-        ai.models.generateContent({
-          model: "gemini-3.5-transcribe",
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: normalizedMime,
-                  data: cleanBase64,
+        (abortSignal) =>
+          ai.models.generateContent({
+            model: "gemini-3.5-transcribe",
+            config: { abortSignal },
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: normalizedMime,
+                    data: cleanBase64,
+                  },
                 },
-              },
-              {
-                text: "Transcribe this voice memo or call recording accurately. Preserve speaker turns, names, dates, commitments, and promises cleanly as plain text.",
-              },
-            ],
-          },
-        }),
-        25000
+                {
+                  text: "Transcribe this voice memo or call recording accurately. Preserve speaker turns, names, dates, commitments, and promises cleanly as plain text.",
+                },
+              ],
+            },
+          }),
+        process.env.VERCEL ? 8500 : 25000,
+        "gemini-3.5-transcribe"
       );
 
       const transcript = (response.text || "").trim();
       if (!transcript) {
         res.status(422).json({
           error: "Oopsie could not detect clear speech in that recording. Try speaking closer to the mic or pasting notes.",
+          code: "INVALID_AI_RESPONSE",
         });
         return;
       }
@@ -2390,7 +2720,7 @@ export function createApiApp() {
         `   - ruleDescription: short follow-up condition if conditional (e.g., "If Rahul hasn't sent the quotation by Friday") or null`,
       ].join("\n");
 
-      const response = await withModelFallback(ai, {
+      const { response, modelUsed } = await withModelFallback(ai, {
         contents: prompt,
         systemInstruction: buildPersonaSystemPrompt(userProfile),
         preferFast: false,
@@ -2451,32 +2781,65 @@ export function createApiApp() {
       });
 
       const defaultDueIso = new Date(Date.now() + 24 * 3600000).toISOString();
-      const parsed = parseJsonSafe(response.text, {
-        person: null as string | null,
-        conversationDate: null as string | null,
-        topic: "Conversation follow-up",
-        promisesByOther: [] as string[],
-        commitmentsByUser: [] as string[],
-        pendingResponses: [] as string[],
-        deadlines: [] as string[],
-        nextActions: [] as string[],
-        clarificationQuestions: [] as string[],
-        suggestedFollowUp: {
-          title: "Conversation follow-up",
-          person: null as string | null,
-          category: "Work",
-          priority: "medium",
-          dueAtIso: defaultDueIso,
-          status: "waiting" as "waiting" | "needs_action",
-          commitmentSummary: "Follow up on the conversation.",
-          ruleDescription: null as string | null,
+      const parsed = parseStrictAiJson(
+        response,
+        (raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+          const obj = raw as Record<string, unknown>;
+          if (
+            typeof obj.topic !== "string" ||
+            !obj.suggestedFollowUp ||
+            typeof obj.suggestedFollowUp !== "object"
+          ) {
+            return null;
+          }
+          const sf = obj.suggestedFollowUp as Record<string, unknown>;
+          if (typeof sf.title !== "string" || !sf.title.trim()) return null;
+          return {
+            person: typeof obj.person === "string" ? obj.person : null,
+            conversationDate: typeof obj.conversationDate === "string" ? obj.conversationDate : null,
+            topic: obj.topic,
+            promisesByOther: Array.isArray(obj.promisesByOther)
+              ? obj.promisesByOther.filter((s): s is string => typeof s === "string")
+              : [],
+            commitmentsByUser: Array.isArray(obj.commitmentsByUser)
+              ? obj.commitmentsByUser.filter((s): s is string => typeof s === "string")
+              : [],
+            pendingResponses: Array.isArray(obj.pendingResponses)
+              ? obj.pendingResponses.filter((s): s is string => typeof s === "string")
+              : [],
+            deadlines: Array.isArray(obj.deadlines)
+              ? obj.deadlines.filter((s): s is string => typeof s === "string")
+              : [],
+            nextActions: Array.isArray(obj.nextActions)
+              ? obj.nextActions.filter((s): s is string => typeof s === "string")
+              : [],
+            clarificationQuestions: Array.isArray(obj.clarificationQuestions)
+              ? obj.clarificationQuestions.filter((s): s is string => typeof s === "string")
+              : [],
+            suggestedFollowUp: {
+              title: sf.title.trim(),
+              person: typeof sf.person === "string" ? sf.person : null,
+              category: typeof sf.category === "string" ? sf.category : "Work",
+              priority: typeof sf.priority === "string" ? sf.priority : "medium",
+              dueAtIso: typeof sf.dueAtIso === "string" ? sf.dueAtIso : defaultDueIso,
+              status: sf.status === "needs_action" ? ("needs_action" as const) : ("waiting" as const),
+              commitmentSummary:
+                typeof sf.commitmentSummary === "string"
+                  ? sf.commitmentSummary
+                  : "Follow up on the conversation.",
+              ruleDescription: typeof sf.ruleDescription === "string" ? sf.ruleDescription : null,
+            },
+          };
         },
-      });
+        "connect-analyze",
+        modelUsed
+      );
 
-      const parsedDueMs = new Date(parsed.suggestedFollowUp?.dueAtIso || "").getTime();
+      const parsedDueMs = new Date(parsed.suggestedFollowUp.dueAtIso || "").getTime();
       if (Number.isNaN(parsedDueMs)) {
         const deadlineSignal = extractDateTimeSignal(
-          [...(parsed.deadlines || []), content.slice(0, 600)].join(" "),
+          [...parsed.deadlines, content.slice(0, 600)].join(" "),
           safeNowIso,
           tz
         );
@@ -2564,7 +2927,7 @@ export function createApiApp() {
         `- confidence: "high" or "medium"`,
       ].join("\n");
 
-      const response = await withModelFallback(ai, {
+      const { response, modelUsed } = await withModelFallback(ai, {
         contents: prompt,
         systemInstruction: buildPersonaSystemPrompt(userProfile),
         preferFast: true,
@@ -2604,21 +2967,31 @@ export function createApiApp() {
         },
       });
 
-      const parsed = parseJsonSafe<{
-        matches: Array<{
-          sourceMessageId: string;
-          matchedReminderId: string;
-          aiReasoning: string;
-          suggestedStatus: "closed" | "needs_action" | "waiting";
-          suggestedSummary: string;
-          confidence: "high" | "medium";
-        }>;
-      }>(response.text, { matches: [] });
+      const parsed = parseStrictAiJson(
+        response,
+        (raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+          const obj = raw as Record<string, unknown>;
+          if (!Array.isArray(obj.matches)) return null;
+          return {
+            matches: obj.matches as Array<{
+              sourceMessageId: string;
+              matchedReminderId: string;
+              aiReasoning: string;
+              suggestedStatus: "closed" | "needs_action" | "waiting";
+              suggestedSummary: string;
+              confidence: "high" | "medium";
+            }>,
+          };
+        },
+        "connect-detect-responses",
+        modelUsed
+      );
 
       const emailById = new Map(emails.map((e) => [e.id, e]));
       const reminderById = new Map(openReminders.map((r) => [r.id, r]));
 
-      const candidates = (parsed.matches || [])
+      const candidates = parsed.matches
         .map((m) => {
           const email = emailById.get(m.sourceMessageId);
           const rem = reminderById.get(m.matchedReminderId);
@@ -2646,6 +3019,31 @@ export function createApiApp() {
     } catch (err) {
       handleGeminiError(res, err, "connect-detect-responses");
     }
+  });
+
+  // Always respond with JSON for unmatched /api/* routes or unexpected Express errors
+  app.use("/api", (_req: Request, res: Response) => {
+    res.status(404).json({
+      error: "API endpoint not found.",
+      code: "ENDPOINT_NOT_FOUND",
+    });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith("/api")) {
+      next(err);
+      return;
+    }
+    const reason = sanitizeTechnicalDetail(err instanceof Error ? err.message : String(err));
+    console.error(`[API unhandled error - ${req.method} ${req.path}] reason="${reason}"`);
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    res.status(500).json({
+      error: "Unexpected server error while processing your request.",
+      code: "INTERNAL_SERVER_ERROR",
+    });
   });
 
   return app;
