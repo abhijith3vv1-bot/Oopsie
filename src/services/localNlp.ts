@@ -403,7 +403,11 @@ function splitMultiClauses(input: string): string[] {
   return cleaned.length > 1 ? cleaned : [input];
 }
 
-function tryMatchItemUpdate(input: string, existingItems: ReminderItem[]): {
+function tryMatchItemUpdate(
+  input: string,
+  existingItems: ReminderItem[],
+  history: ChatTurn[] = []
+): {
   update: ChatItemUpdate;
   item: ReminderItem;
 } | null {
@@ -421,7 +425,7 @@ function tryMatchItemUpdate(input: string, existingItems: ReminderItem[]): {
     'mark', 'set', 'as', 'done', 'complete', 'completed', 'closed', 'finished',
     'delete', 'remove', 'cancel', 'snooze', 'reschedule', 'move', 'postpone',
     'shift', 'reminder', 'task', 'the', 'my', 'for', 'to', 'at', 'on',
-    'tonight', 'today', 'tomorrow', 'minutes', 'hours', 'min', 'hr', 'am', 'pm', 'mp',
+    'tonight', 'today', 'tomorrow', 'minutes', 'hours', 'min', 'hr', 'am', 'pm', 'mp', 'ma',
   ]);
   const tokens = lower.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter((t) => t.length >= 2 && !stop.has(t));
 
@@ -435,6 +439,15 @@ function tryMatchItemUpdate(input: string, existingItems: ReminderItem[]): {
       }
       if (score > 0 && (!best || score > best.score)) {
         best = { item, score };
+      }
+    }
+  }
+  if (!best && (isReschedule || isSnooze) && history.length > 0) {
+    const recentText = history.slice(-4).map((h) => h.text).join(' ').toLowerCase();
+    for (const item of active) {
+      if (recentText.includes(item.title.toLowerCase())) {
+        best = { item, score: 1 };
+        break;
       }
     }
   }
@@ -538,7 +551,7 @@ export function parseReminderInputLocally(params: {
   }
 
   // 2. Check existing item updates
-  const matchedUpdate = tryMatchItemUpdate(trimmed, existing);
+  const matchedUpdate = tryMatchItemUpdate(trimmed, existing, history);
   if (matchedUpdate) {
     const label =
       matchedUpdate.update.updateType === 'complete'

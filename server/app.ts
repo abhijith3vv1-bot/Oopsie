@@ -761,6 +761,128 @@ function extractCleanReminderTask(userTexts: string[]): {
   return { title, person, category };
 }
 
+interface FallbackExistingItem {
+  id: string;
+  title: string;
+  person: string | null;
+  status: string;
+  dueAt: string;
+  lastNote: string | null;
+}
+
+function tryMatchServerItemUpdate(
+  input: string,
+  existingItems: FallbackExistingItem[] | undefined,
+  history: ParseHistoryTurn[],
+  nowIso: string,
+  timeZone: string
+) {
+  const active = (existingItems || []).filter((i) => i.status !== "closed");
+  if (active.length === 0) return null;
+
+  const lower = input.toLowerCase();
+  const isComplete = /\b(mark|set)\b.+\b(done|complete|completed|closed|finished)\b|\bcomplete\b.+\breminder\b|\bdone with\b/i.test(lower);
+  const isDelete = /\b(delete|remove|cancel|drop)\b.+\b(reminder|task)\b/i.test(lower);
+  const isReschedule = /\b(reschedule|move|postpone|shift|change\s+(?:the\s+)?time)\b/i.test(lower);
+  const isSnooze = /\b(snooze|push back|delay)\b/i.test(lower);
+
+  if (!isComplete && !isDelete && !isSnooze && !isReschedule) return null;
+
+  const stop = new Set([
+    "mark", "set", "as", "done", "complete", "completed", "closed", "finished",
+    "delete", "remove", "cancel", "snooze", "reschedule", "move", "postpone",
+    "shift", "reminder", "task", "the", "my", "for", "to", "at", "on",
+    "tonight", "today", "tomorrow", "minutes", "hours", "min", "hr", "am", "pm", "mp", "ma",
+  ]);
+  const tokens = lower.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((t) => t.length >= 2 && !stop.has(t));
+
+  let best: { item: FallbackExistingItem; score: number } | null = null;
+  if (tokens.length > 0) {
+    for (const item of active) {
+      const hay = `${item.title} ${item.person || ""}`.toLowerCase();
+      let score = 0;
+      for (const tok of tokens) {
+        if (hay.includes(tok)) score += 1;
+      }
+      if (score > 0 && (!best || score > best.score)) {
+        best = { item, score };
+      }
+    }
+  }
+  if (!best && (isReschedule || isSnooze) && history.length > 0) {
+    const recentText = history.slice(-4).map((h) => h.text).join(" ").toLowerCase();
+    for (const item of active) {
+      if (recentText.includes(item.title.toLowerCase())) {
+        best = { item, score: 1 };
+        break;
+      }
+    }
+  }
+  if (!best && (isReschedule || isSnooze) && active.length === 1) {
+    best = { item: active[0], score: 1 };
+  }
+  if (!best) return null;
+
+  if (isComplete) {
+    return {
+      action: "update_item" as const,
+      needsClarification: false,
+      clarifyingQuestion: null,
+      quickOptions: [],
+      allowCustomDateTimePicker: false,
+      items: [],
+      citedItemIds: [best.item.id],
+      itemUpdate: {
+        targetItemId: best.item.id,
+        updateType: "complete" as const,
+        newDueAtIso: null,
+        noteText: null,
+      },
+      assistantReply: `Marked "${best.item.title}" as done!`,
+    };
+  }
+  if (isDelete) {
+    return {
+      action: "update_item" as const,
+      needsClarification: false,
+      clarifyingQuestion: null,
+      quickOptions: [],
+      allowCustomDateTimePicker: false,
+      items: [],
+      citedItemIds: [best.item.id],
+      itemUpdate: {
+        targetItemId: best.item.id,
+        updateType: "delete" as const,
+        newDueAtIso: null,
+        noteText: null,
+      },
+      assistantReply: `Removed "${best.item.title}" from your list.`,
+    };
+  }
+
+  const sig = extractDateTimeSignal(input, nowIso, timeZone);
+  const newDueIso = sig.dueAtIso || new Date(new Date(nowIso).getTime() + 3600000).toISOString();
+  const friendlyDue = formatFriendlyDateTime(newDueIso, timeZone);
+  return {
+    action: "update_item" as const,
+    needsClarification: false,
+    clarifyingQuestion: null,
+    quickOptions: [],
+    allowCustomDateTimePicker: false,
+    items: [],
+    citedItemIds: [best.item.id],
+    itemUpdate: {
+      targetItemId: best.item.id,
+      updateType: isReschedule ? ("reschedule" as const) : ("snooze" as const),
+      newDueAtIso: newDueIso,
+      noteText: isReschedule ? `Moved to ${friendlyDue}.` : "Snoozed from chat",
+    },
+    assistantReply: isReschedule
+      ? `Moved "${best.item.title}" to ${friendlyDue}.`
+      : `Snoozed "${best.item.title}" to ${friendlyDue}.`,
+  };
+}
+
 function resolveConversationParseFallback(params: {
   input: string;
   conversationHistory?: ParseHistoryTurn[];
@@ -768,9 +890,21 @@ function resolveConversationParseFallback(params: {
   timezone: string;
   userProfile?: UserProfilePayload;
   skipOptionsPrompt?: boolean;
+  existingItems?: FallbackExistingItem[];
 }) {
   const tz = params.timezone || params.userProfile?.timezone || "UTC";
   const history = params.conversationHistory || [];
+
+  const matchedUpdate = tryMatchServerItemUpdate(
+    params.input,
+    params.existingItems,
+    history,
+    params.nowIso,
+    tz
+  );
+  if (matchedUpdate) {
+    return matchedUpdate;
+  }
 
   let startIdx = 0;
   for (let i = history.length - 1; i >= 0; i--) {
@@ -1267,6 +1401,7 @@ export function createApiApp() {
             timezone: resolvedTimezone,
             userProfile,
             skipOptionsPrompt: Boolean(skipOptionsPrompt),
+            existingItems,
           })
         );
         return;
@@ -1345,6 +1480,7 @@ export function createApiApp() {
             timezone: resolvedTimezone,
             userProfile,
             skipOptionsPrompt: Boolean(skipOptionsPrompt),
+            existingItems,
           })
         );
         return;
@@ -1495,11 +1631,59 @@ export function createApiApp() {
           parsed.nextFollowUpIso = norm.iso;
           if (norm.corrected) {
             parsed.nextFollowUpLabel = formatFriendlyDateTime(norm.iso, resolvedTz);
+            parsed.assistantReply = `Got it — saved your update. Want me to check back ${parsed.nextFollowUpLabel}?`;
           }
         }
       }
       res.json(parsed);
     } catch (err) {
+      if (isTransientGeminiError(err)) {
+        const { item, userReply, nowIso, timezone, userProfile } = req.body as {
+          item?: { title?: string; person?: string | null; followUpRule?: { intervalDays?: number | null } };
+          userReply?: string;
+          nowIso?: string;
+          timezone?: string;
+          userProfile?: UserProfilePayload;
+        };
+        const trimmed = String(userReply || "").trim();
+        const lower = trimmed.toLowerCase();
+        const resolvedTz = timezone || userProfile?.timezone || "UTC";
+        const safeNowIso = nowIso || new Date().toISOString();
+        const isResolved = /\b(all done|done|closed|close it|finished|completed|paid|resolved|sorted|received|got it|dropped|cancel)\b/i.test(lower);
+        if (isResolved) {
+          res.json({
+            summary: trimmed || "Marked as resolved.",
+            isResolved: true,
+            suggestedStatus: "closed",
+            nextFollowUpIso: null,
+            nextFollowUpLabel: null,
+            assistantReply: "Nice, that's wrapped up and closed!",
+          });
+          return;
+        }
+        const sig = extractDateTimeSignal(trimmed, safeNowIso, resolvedTz);
+        let nextIso = sig.dueAtIso;
+        if (!nextIso && sig.hasDay) {
+          nextIso = extractDateTimeSignal(`${sig.dayLabel} at 9:30 AM`, safeNowIso, resolvedTz).dueAtIso;
+        }
+        if (!nextIso) {
+          const days = item?.followUpRule?.intervalDays && item.followUpRule.intervalDays > 0
+            ? item.followUpRule.intervalDays
+            : 2;
+          nextIso = new Date(new Date(safeNowIso).getTime() + days * 86400000).toISOString();
+        }
+        const friendly = formatFriendlyDateTime(nextIso, resolvedTz);
+        const waiting = Boolean(item?.person) || /\bwaiting|reply|promised|asked for|replied\b/i.test(lower);
+        res.json({
+          summary: trimmed,
+          isResolved: false,
+          suggestedStatus: waiting ? "waiting" : "needs_action",
+          nextFollowUpIso: nextIso,
+          nextFollowUpLabel: friendly,
+          assistantReply: `Got it—saved your update. Want me to check back ${friendly}?`,
+        });
+        return;
+      }
       handleGeminiError(res, err, "update");
     }
   });
