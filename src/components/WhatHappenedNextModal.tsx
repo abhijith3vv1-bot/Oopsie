@@ -175,7 +175,7 @@ export function WhatHappenedNextModal({
   const handleConfirmWaiting = () => {
     const nowIso = new Date().toISOString();
     const { iso, label } = resolveSelectedDueIso();
-    const safeIso = adjustOutOfQuietHours(iso, userProfile);
+    const safeIso = schedulePreset === 'custom' ? iso : adjustOutOfQuietHours(iso, userProfile);
     const note = waitingNote.trim();
 
     const updated: ReminderItem = {
@@ -212,7 +212,7 @@ export function WhatHappenedNextModal({
     if (!trimmed) return;
     const nowIso = new Date().toISOString();
     const { iso, label } = resolveSelectedDueIso();
-    const safeIso = adjustOutOfQuietHours(iso, userProfile);
+    const safeIso = schedulePreset === 'custom' ? iso : adjustOutOfQuietHours(iso, userProfile);
 
     const updated: ReminderItem = {
       ...item,
@@ -242,7 +242,7 @@ export function WhatHappenedNextModal({
   const handleConfirmFollowUpAgain = () => {
     const nowIso = new Date().toISOString();
     const { iso, label } = resolveSelectedDueIso();
-    const safeIso = adjustOutOfQuietHours(iso, userProfile);
+    const safeIso = schedulePreset === 'custom' ? iso : adjustOutOfQuietHours(iso, userProfile);
     const daysNum = Number(recurringDays);
     const hasInterval = !Number.isNaN(daysNum) && daysNum > 0;
 

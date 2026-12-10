@@ -50,6 +50,14 @@ export function isNotificationTriggerSupported(): boolean {
   );
 }
 
+export function isEmbeddedIframe(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 export function getNotificationPermission(): NotificationPermission | 'unsupported' {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
@@ -115,6 +123,37 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+async function waitForActiveWorker(
+  reg: ServiceWorkerRegistration,
+  timeoutMs = 4500
+): Promise<ServiceWorkerRegistration> {
+  if (reg.active) return reg;
+
+  const pending = reg.installing || reg.waiting;
+  if (!pending) return reg;
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      pending.removeEventListener('statechange', onStateChange);
+      resolve();
+    };
+    const onStateChange = () => {
+      if (reg.active || pending.state === 'activated' || pending.state === 'redundant') {
+        finish();
+      }
+    };
+    const timer = window.setTimeout(finish, timeoutMs);
+    pending.addEventListener('statechange', onStateChange);
+    onStateChange();
+  });
+
+  return reg;
+}
+
 export async function getActivePushRegistration(): Promise<ServiceWorkerRegistration | null> {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
     return null;
@@ -122,21 +161,23 @@ export async function getActivePushRegistration(): Promise<ServiceWorkerRegistra
 
   try {
     const existing = await navigator.serviceWorker.getRegistration('/');
-    if (existing) return existing;
-
-    if (import.meta.env.DEV) {
-      // Minimal notification-only worker with zero fetch interception so Vite dev modules never break
-      const devReg = await navigator.serviceWorker.register(DEV_PUSH_SW_URL, { scope: '/' });
-      return devReg;
+    if (existing) {
+      return await waitForActiveWorker(existing);
     }
 
-    const ready = await Promise.race([
-      navigator.serviceWorker.ready,
-      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
-    ]);
-    return ready;
+    const swUrl = import.meta.env.DEV ? DEV_PUSH_SW_URL : '/sw.js';
+    const registered = await navigator.serviceWorker.register(swUrl, { scope: '/' });
+    return await waitForActiveWorker(registered);
   } catch {
-    return null;
+    try {
+      const ready = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2000)),
+      ]);
+      return ready;
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -201,6 +242,7 @@ export async function enablePushNotifications(): Promise<PushEnableResult> {
 
   if (permission !== 'granted') {
     setPushEnabled(false);
+    const inIframe = isEmbeddedIframe();
     return {
       supported: true,
       granted: false,
@@ -208,8 +250,12 @@ export async function enablePushNotifications(): Promise<PushEnableResult> {
       subscribed: false,
       error:
         permission === 'denied'
-          ? 'Notifications are blocked in your browser site settings.'
-          : 'Notification permission was dismissed.',
+          ? inIframe
+            ? 'Notifications are blocked inside this preview frame. Open Oopsie in a full browser tab and allow Notifications.'
+            : 'Notifications are blocked in your browser site settings.'
+          : inIframe
+            ? 'Browser blocked the notification prompt inside this preview frame. Open Oopsie in a full browser tab to enable OS push notifications.'
+            : 'Notification permission was dismissed.',
     };
   }
 
@@ -276,13 +322,33 @@ export async function sendPushNotification(params: {
     ],
   } as NotificationOptions;
 
+  const minimalOptions: NotificationOptions = {
+    body: params.body,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    tag,
+    data: {
+      itemId: params.itemId,
+      url: targetUrl,
+    },
+  };
+
   try {
     const reg = await getActivePushRegistration();
     if (reg && typeof reg.showNotification === 'function') {
-      await reg.showNotification(params.title, options);
-      return true;
+      try {
+        await reg.showNotification(params.title, options);
+        return true;
+      } catch {
+        try {
+          await reg.showNotification(params.title, minimalOptions);
+          return true;
+        } catch {
+          // Continue to controller/Notification fallbacks
+        }
+      }
     }
-    const controller = navigator.serviceWorker?.controller;
+    const controller = navigator.serviceWorker?.controller || reg?.active;
     if (controller) {
       controller.postMessage({
         type: 'OOPSIE_SHOW_NOTIFICATION',
@@ -334,25 +400,30 @@ export async function schedulePushForReminder(item: ReminderItem): Promise<void>
     ).TimestampTrigger;
 
     if (isNotificationTriggerSupported() && TriggerCtor) {
-      await reg.showNotification(title, {
-        body,
-        icon: '/pwa-192x192.png',
-        badge: '/pwa-192x192.png',
-        tag,
-        showTrigger: new TriggerCtor(dueMs),
-        data: {
-          itemId: item.id,
-          url: `/?alarmAction=open&itemId=${encodeURIComponent(item.id)}`,
-        },
-        actions: [
-          { action: 'done', title: 'Done' },
-          { action: 'snooze-10', title: 'Snooze 10 min' },
-        ],
-      } as NotificationOptions);
-      return;
+      try {
+        await reg.showNotification(title, {
+          body,
+          icon: '/pwa-192x192.png',
+          badge: '/pwa-192x192.png',
+          tag,
+          showTrigger: new TriggerCtor(dueMs),
+          data: {
+            itemId: item.id,
+            url: `/?alarmAction=open&itemId=${encodeURIComponent(item.id)}`,
+          },
+          actions: [
+            { action: 'done', title: 'Done' },
+            { action: 'snooze-10', title: 'Snooze 10 min' },
+          ],
+        } as NotificationOptions);
+        return;
+      } catch {
+        // Fall back to worker timer scheduling below
+      }
     }
 
-    reg.active?.postMessage({
+    const worker = reg.active || navigator.serviceWorker?.controller;
+    worker?.postMessage({
       type: 'OOPSIE_SCHEDULE_NOTIFICATION',
       payload: {
         itemId: item.id,

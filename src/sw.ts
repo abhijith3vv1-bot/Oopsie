@@ -162,6 +162,31 @@ sw.addEventListener('install', (event) => {
   );
 });
 
+const scheduledNotificationTimers = new Map<string, number>();
+
+async function showNotificationWithFallback(title: string, options: NotificationOptions) {
+  try {
+    await sw.registration.showNotification(title, options);
+  } catch {
+    const minimal: NotificationOptions = {
+      body: options.body,
+      icon: options.icon || '/pwa-192x192.png',
+      badge: options.badge || '/pwa-192x192.png',
+      tag: options.tag,
+      data: options.data,
+    };
+    await sw.registration.showNotification(title, minimal);
+  }
+}
+
+function clearScheduledTimerForTag(tag: string) {
+  const existing = scheduledNotificationTimers.get(tag);
+  if (typeof existing === 'number') {
+    self.clearTimeout(existing);
+    scheduledNotificationTimers.delete(tag);
+  }
+}
+
 sw.addEventListener('message', (event) => {
   const type = event.data?.type;
   const payload = event.data?.payload;
@@ -172,38 +197,69 @@ sw.addEventListener('message', (event) => {
   }
 
   if (type === 'OOPSIE_SHOW_NOTIFICATION' && payload?.title) {
-    event.waitUntil(
-      sw.registration.showNotification(payload.title, payload.options || {})
-    );
+    event.waitUntil(showNotificationWithFallback(payload.title, payload.options || {}));
     return;
   }
 
   if (type === 'OOPSIE_SCHEDULE_NOTIFICATION' && payload?.dueMs && payload.title) {
+    const itemId = payload.itemId || '';
+    const tag = payload.tag || (itemId ? `oopsie-alarm-${itemId}` : 'oopsie-push');
+    const body = payload.body || 'Tap to record what happened next or snooze.';
+    const dataPayload = {
+      itemId,
+      url: itemId ? `/?alarmAction=open&itemId=${encodeURIComponent(itemId)}` : '/',
+    };
+    const notifOptions = {
+      body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag,
+      renotify: true,
+      vibrate: [200, 100, 200, 100, 400],
+      data: dataPayload,
+      actions: [
+        { action: 'done', title: 'Done' },
+        { action: 'snooze-10', title: 'Snooze 10 min' },
+      ],
+    } as NotificationOptions;
+
+    clearScheduledTimerForTag(tag);
+
     if (typeof sw.TimestampTrigger === 'function') {
       const TriggerCtor = sw.TimestampTrigger;
-      const itemId = payload.itemId || '';
       event.waitUntil(
-        sw.registration.showNotification(payload.title, {
-          body: payload.body || 'Tap to record what happened next or snooze.',
-          icon: '/pwa-192x192.png',
-          badge: '/pwa-192x192.png',
-          tag: payload.tag || (itemId ? `oopsie-alarm-${itemId}` : 'oopsie-push'),
-          showTrigger: new TriggerCtor(payload.dueMs),
-          data: {
-            itemId,
-            url: itemId ? `/?alarmAction=open&itemId=${encodeURIComponent(itemId)}` : '/',
-          },
-          actions: [
-            { action: 'done', title: 'Done' },
-            { action: 'snooze-10', title: 'Snooze 10 min' },
-          ],
-        } as NotificationOptions)
+        sw.registration
+          .showNotification(payload.title, {
+            ...notifOptions,
+            showTrigger: new TriggerCtor(payload.dueMs),
+          } as NotificationOptions)
+          .catch(() => {
+            const delay = Math.max(0, payload.dueMs! - Date.now());
+            if (delay <= 2147483647) {
+              const id = self.setTimeout(() => {
+                scheduledNotificationTimers.delete(tag);
+                void showNotificationWithFallback(payload.title!, notifOptions);
+              }, delay);
+              scheduledNotificationTimers.set(tag, id);
+            }
+          })
       );
+      return;
+    }
+
+    const delay = Math.max(0, payload.dueMs - Date.now());
+    if (delay <= 2147483647) {
+      const id = self.setTimeout(() => {
+        scheduledNotificationTimers.delete(tag);
+        void showNotificationWithFallback(payload.title!, notifOptions);
+      }, delay);
+      scheduledNotificationTimers.set(tag, id);
     }
     return;
   }
 
   if (type === 'OOPSIE_CANCEL_NOTIFICATION' && payload?.tag) {
+    clearScheduledTimerForTag(payload.tag);
     event.waitUntil(
       sw.registration
         .getNotifications({ tag: payload.tag, includeTriggered: true })
@@ -322,7 +378,7 @@ sw.addEventListener('push', (event) => {
     (payload.itemId ? `/?alarmAction=open&itemId=${encodeURIComponent(payload.itemId)}` : '/');
 
   event.waitUntil(
-    sw.registration.showNotification(payload.title, {
+    showNotificationWithFallback(payload.title, {
       body: payload.body,
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',

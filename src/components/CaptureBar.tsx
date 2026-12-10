@@ -72,7 +72,6 @@ export function CaptureBar({
     Array<ChatExchangeMessage & { citedIds?: string[]; lastFailedInput?: string }>
   >([]);
   const [activeThread, setActiveThread] = useState<ChatTurn[]>([]);
-  const [topicBoundaryIndex, setTopicBoundaryIndex] = useState<number>(0);
   const [inlineDateTime, setInlineDateTime] = useState(() => {
     const d = new Date(Date.now() + 3600000);
     d.setMinutes(0, 0, 0);
@@ -108,7 +107,6 @@ export function CaptureBar({
     if (seedPrompt?.text) {
       setText(seedPrompt.text);
       setActiveThread([]);
-      setTopicBoundaryIndex(messages.length);
       window.setTimeout(() => inputRef?.current?.focus(), 120);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -249,7 +247,6 @@ export function CaptureBar({
           ? `${activeThread.filter((t) => t.role === 'user').map((t) => t.text).join(' · ')} · ${trimmed}`
           : trimmed;
       setActiveThread([]);
-      setTopicBoundaryIndex(Math.min(20, messages.length + 2));
 
       const created = onCreateItems(normalizedDrafts, threadSummary);
 
@@ -293,14 +290,7 @@ export function CaptureBar({
       setIsListening(false);
     }
 
-    const sessionHistory: ChatTurn[] = messages
-      .slice(topicBoundaryIndex)
-      .filter((m) => !m.isError)
-      .slice(-8)
-      .map((m) => ({
-        role: m.role,
-        text: m.text,
-      }));
+    const sessionHistory: ChatTurn[] = activeThread.slice(-8);
 
     const userMsg: ChatExchangeMessage = {
       id: crypto.randomUUID(),
@@ -309,10 +299,6 @@ export function CaptureBar({
       timestamp: new Date().toISOString(),
     };
 
-    const overflow = Math.max(0, messages.length + 1 - 20);
-    if (overflow > 0) {
-      setTopicBoundaryIndex((idx) => Math.max(0, idx - overflow));
-    }
     setMessages((prev) => [...prev, userMsg].slice(-20));
     setText('');
 
@@ -461,10 +447,7 @@ export function CaptureBar({
             {activeThread.length > 0 && (
               <button
                 type="button"
-                onClick={() => {
-                  setActiveThread([]);
-                  setTopicBoundaryIndex(messages.length);
-                }}
+                onClick={() => setActiveThread([])}
                 className="min-h-[44px] sm:min-h-[40px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs text-[#666173] hover:text-[#24212B] dark:hover:text-[#F5F3FA]"
               >
                 <X className="w-3.5 h-3.5" />
@@ -503,7 +486,6 @@ export function CaptureBar({
                 onClick={() => {
                   setMessages([]);
                   setActiveThread([]);
-                  setTopicBoundaryIndex(0);
                 }}
                 className="text-xs text-[#666173] hover:text-[#24212B] dark:hover:text-[#F5F3FA]"
               >

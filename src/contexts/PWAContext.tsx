@@ -78,9 +78,11 @@ export function PWAProvider({ children }: { children: ReactNode }) {
             if (scriptUrl.endsWith('/push-sw.js')) continue;
             void reg.unregister();
           }
-          if (isPushEnabled()) {
-            void getActivePushRegistration().then((reg) => syncPushSubscription(reg));
-          }
+          void getActivePushRegistration().then((reg) => {
+            if (isPushEnabled()) {
+              void syncPushSubscription(reg);
+            }
+          });
         });
       }
       if (typeof caches !== 'undefined') {
@@ -97,7 +99,7 @@ export function PWAProvider({ children }: { children: ReactNode }) {
 
     let cleanupInterval: number | undefined;
     const updateSW = registerSW({
-      immediate: false,
+      immediate: true,
       onNeedRefresh() {
         setNeedRefresh(true);
       },

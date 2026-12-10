@@ -672,7 +672,7 @@ function extractOptionChoices(texts: string[]) {
   }
 
   if (
-    /\bone[-\s]?time\b|\bsave as normal\b|\bnormal\b|\bjust once\b|\bno follow\b|\byes\b|\bsave\b|\block it in\b|\bconfirm\b/.test(
+    /\bone[-\s]?time\b|\bjust once\b|\bremind(?: me)? once\b|\bno repeat\b|\bsave as normal\b|\bnormal\b|\bno follow\b|\bmedium priority\b|\bstandard\b|\byes\b|\bsave\b|\block it in\b|\bconfirm\b/.test(
       joined
     )
   ) {
@@ -968,7 +968,9 @@ function resolveConversationParseFallback(params: {
   const assistantAskedOptions = activeTurns.some(
     (t) =>
       t.role === "assistant" &&
-      /priority|options|one-time|every|follow up|how should oopsie handle/i.test(t.text)
+      /priority|options|one-time|every|follow up|how (?:should|would)(?: you like)? oopsie|how would you like|handle it/i.test(
+        t.text
+      )
   );
   const optionsReady =
     Boolean(params.skipOptionsPrompt) ||
@@ -1369,6 +1371,20 @@ export function createApiApp() {
           threadUserText
         );
 
+      const activeThreadUserTexts = [
+        ...activeThreadTurns.filter((t) => t.role === "user").map((t) => t.text),
+        input,
+      ];
+      const latestOptions = extractOptionChoices([input]);
+      const threadOptions = extractOptionChoices(activeThreadUserTexts);
+      const assistantAskedOptionsInThread = activeThreadTurns.some(
+        (t) =>
+          t.role === "assistant" &&
+          /priority|options|one-time|every|follow up|how (?:should|would)(?: you like)? oopsie|how would you like|handle it/i.test(
+            t.text
+          )
+      );
+
       const modelBrokenCreate =
         parsed.action === "create" && (!Array.isArray(parsed.items) || parsed.items.length === 0);
       const modelGuessedMissingDateTime =
@@ -1386,12 +1402,20 @@ export function createApiApp() {
         threadHasTimeSignal &&
         combinedSig.hasDay &&
         combinedSig.hasTime;
+      const modelFailedAfterOptionsGiven =
+        (parsed.action === "clarify" || parsed.action === "chitchat") &&
+        threadHasDaySignal &&
+        threadHasTimeSignal &&
+        combinedSig.hasDay &&
+        combinedSig.hasTime &&
+        (assistantAskedOptionsInThread || latestOptions.optionsExplicit);
 
       if (
         modelBrokenCreate ||
         modelGuessedMissingDateTime ||
         modelReaskedDayTimeAfterUserGaveIt ||
-        modelAskedOptionsWhenSkipped
+        modelAskedOptionsWhenSkipped ||
+        modelFailedAfterOptionsGiven
       ) {
         res.json(
           resolveConversationParseFallback({
@@ -1421,6 +1445,34 @@ export function createApiApp() {
           if (norm.iso) {
             rec.dueAtIso = norm.iso;
             if (norm.corrected) correctedDueCount += 1;
+          }
+          if (parsed.items.length === 1 && threadOptions.optionsExplicit) {
+            if (threadOptions.priority === "high" || threadOptions.priority === "low") {
+              rec.priority = threadOptions.priority;
+            }
+            if (threadOptions.intervalDays) {
+              rec.needsFollowUp = true;
+              rec.followUpRule = {
+                enabled: true,
+                intervalDays: threadOptions.intervalDays,
+                description: `Check every ${threadOptions.intervalDays} day${threadOptions.intervalDays === 1 ? "" : "s"} until resolved`,
+              };
+            } else if (threadOptions.followUpEnabled) {
+              rec.needsFollowUp = true;
+              const existingRule =
+                rec.followUpRule && typeof rec.followUpRule === "object"
+                  ? (rec.followUpRule as Record<string, unknown>)
+                  : {};
+              rec.followUpRule = {
+                enabled: true,
+                intervalDays:
+                  typeof existingRule.intervalDays === "number" ? existingRule.intervalDays : null,
+                description:
+                  typeof existingRule.description === "string" && existingRule.description
+                    ? existingRule.description
+                    : "Check in after reminder triggers",
+              };
+            }
           }
           return rec;
         });

@@ -8,6 +8,30 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+const scheduledNotificationTimers = new Map();
+
+async function showNotificationWithFallback(title, options) {
+  try {
+    await self.registration.showNotification(title, options);
+  } catch {
+    await self.registration.showNotification(title, {
+      body: options.body,
+      icon: options.icon || '/pwa-192x192.png',
+      badge: options.badge || '/pwa-192x192.png',
+      tag: options.tag,
+      data: options.data,
+    });
+  }
+}
+
+function clearScheduledTimerForTag(tag) {
+  const existing = scheduledNotificationTimers.get(tag);
+  if (typeof existing === 'number') {
+    self.clearTimeout(existing);
+    scheduledNotificationTimers.delete(tag);
+  }
+}
+
 self.addEventListener('push', (event) => {
   let payload = {
     title: 'Oopsie Reminder',
@@ -31,7 +55,7 @@ self.addEventListener('push', (event) => {
   }
 
   event.waitUntil(
-    self.registration.showNotification(payload.title, {
+    showNotificationWithFallback(payload.title, {
       body: payload.body,
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
@@ -53,37 +77,66 @@ self.addEventListener('push', (event) => {
 self.addEventListener('message', (event) => {
   const data = event.data || {};
   if (data.type === 'OOPSIE_SHOW_NOTIFICATION' && data.payload?.title) {
-    event.waitUntil(
-      self.registration.showNotification(data.payload.title, data.payload.options || {})
-    );
+    event.waitUntil(showNotificationWithFallback(data.payload.title, data.payload.options || {}));
     return;
   }
 
-  if (data.type === 'OOPSIE_SCHEDULE_NOTIFICATION' && data.payload?.dueMs) {
-    const { title, body, tag, itemId, dueMs } = data.payload;
+  if (data.type === 'OOPSIE_SCHEDULE_NOTIFICATION' && data.payload?.dueMs && data.payload?.title) {
+    const { title, body, itemId, dueMs } = data.payload;
+    const tag = data.payload.tag || (itemId ? `oopsie-alarm-${itemId}` : 'oopsie-push');
+    const notifOptions = {
+      body: body || 'Tap to record what happened next or snooze.',
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag,
+      renotify: true,
+      vibrate: [200, 100, 200, 100, 400],
+      data: {
+        itemId: itemId || '',
+        url: itemId ? `/?alarmAction=open&itemId=${encodeURIComponent(itemId)}` : '/',
+      },
+      actions: [
+        { action: 'done', title: 'Done' },
+        { action: 'snooze-10', title: 'Snooze 10 min' },
+      ],
+    };
+
+    clearScheduledTimerForTag(tag);
+
     if (typeof self.TimestampTrigger === 'function') {
       event.waitUntil(
-        self.registration.showNotification(title, {
-          body,
-          icon: '/pwa-192x192.png',
-          badge: '/pwa-192x192.png',
-          tag,
-          showTrigger: new self.TimestampTrigger(dueMs),
-          data: {
-            itemId,
-            url: itemId ? `/?alarmAction=open&itemId=${encodeURIComponent(itemId)}` : '/',
-          },
-          actions: [
-            { action: 'done', title: 'Done' },
-            { action: 'snooze-10', title: 'Snooze 10 min' },
-          ],
-        })
+        self.registration
+          .showNotification(title, {
+            ...notifOptions,
+            showTrigger: new self.TimestampTrigger(dueMs),
+          })
+          .catch(() => {
+            const delay = Math.max(0, dueMs - Date.now());
+            if (delay <= 2147483647) {
+              const id = self.setTimeout(() => {
+                scheduledNotificationTimers.delete(tag);
+                void showNotificationWithFallback(title, notifOptions);
+              }, delay);
+              scheduledNotificationTimers.set(tag, id);
+            }
+          })
       );
+      return;
+    }
+
+    const delay = Math.max(0, dueMs - Date.now());
+    if (delay <= 2147483647) {
+      const id = self.setTimeout(() => {
+        scheduledNotificationTimers.delete(tag);
+        void showNotificationWithFallback(title, notifOptions);
+      }, delay);
+      scheduledNotificationTimers.set(tag, id);
     }
     return;
   }
 
   if (data.type === 'OOPSIE_CANCEL_NOTIFICATION' && data.payload?.tag) {
+    clearScheduledTimerForTag(data.payload.tag);
     event.waitUntil(
       self.registration
         .getNotifications({ tag: data.payload.tag, includeTriggered: true })

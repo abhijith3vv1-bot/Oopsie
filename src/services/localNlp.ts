@@ -302,7 +302,7 @@ function extractOptionChoices(texts: string[]) {
   }
 
   if (
-    /\bone[-\s]?time\b|\bsave as normal\b|\bnormal\b|\bjust once\b|\bno follow\b|\byes\b|\bsave\b|\block it in\b|\bconfirm\b/.test(
+    /\bone[-\s]?time\b|\bjust once\b|\bremind(?: me)? once\b|\bno repeat\b|\bsave as normal\b|\bnormal\b|\bno follow\b|\bmedium priority\b|\bstandard\b|\byes\b|\bsave\b|\block it in\b|\bconfirm\b/.test(
       joined
     )
   ) {
@@ -693,7 +693,9 @@ export function parseReminderInputLocally(params: {
   const assistantAskedOptions = activeTurns.some(
     (t) =>
       t.role === 'assistant' &&
-      /priority|options|one-time|every|follow up|how would you like oopsie/i.test(t.text)
+      /priority|options|one-time|every|follow up|how (?:should|would)(?: you like)? oopsie|how would you like|handle it/i.test(
+        t.text
+      )
   );
 
   // One-shot quick-add modal flow can auto-fill defaults rather than looping through clarifications

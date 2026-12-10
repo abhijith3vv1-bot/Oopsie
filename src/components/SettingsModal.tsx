@@ -36,6 +36,7 @@ import {
   disablePushNotifications,
   enablePushNotifications,
   getNotificationPermission,
+  isEmbeddedIframe,
   isPushEnabled,
   isPushSupported,
   sendPushNotification,
@@ -147,6 +148,14 @@ export function SettingsModal({
   };
 
   const handleTestMyAlarm = async () => {
+    await unlockAudio();
+
+    if (isPushSupported() && getNotificationPermission() === 'default') {
+      const pushRes = await enablePushNotifications();
+      setNotifStatus(pushRes.permission);
+      setPushEnabledState(pushRes.granted && isPushEnabled());
+    }
+
     const draftProfile: UserProfile = {
       ...profile,
       soundEnabled,
@@ -155,17 +164,28 @@ export function SettingsModal({
       alarmIntensity,
     };
     const res = await testAlarm(draftProfile);
+    setNotifStatus(res.permission);
+    setPushEnabledState(res.permission === 'granted' && isPushEnabled());
+
     const parts: string[] = [];
-    parts.push(soundEnabled ? (res.audioOk ? 'sound played' : 'sound muted by browser') : 'sound is off');
+    parts.push(soundEnabled ? (res.audioOk ? 'sound played' : 'sound blocked by browser') : 'sound is off');
     parts.push(res.vibrateSupported ? 'vibration pulsed' : 'vibration unavailable on this device');
     if (res.notificationSent) {
       parts.push('push notification sent');
     } else if (res.permission === 'denied') {
-      parts.push('push notifications blocked in browser');
+      parts.push(
+        isEmbeddedIframe()
+          ? 'push notifications blocked inside preview frame (open Oopsie in a full browser tab)'
+          : 'push notifications blocked in browser settings'
+      );
     } else if (res.permission === 'default') {
-      parts.push('enable push notifications to preview OS banner');
-    } else if (!pushEnabled) {
-      parts.push('push notifications paused on this device');
+      parts.push(
+        isEmbeddedIframe()
+          ? 'preview frame blocked notification prompt — open Oopsie in a full browser tab to enable OS push alerts'
+          : 'allow notification prompt to preview OS banner'
+      );
+    } else if (res.permission === 'granted') {
+      parts.push('OS banner blocked in this browser view — try opening Oopsie in a full tab');
     }
     setTestFeedback(`Tested: ${parts.join(' · ')}.`);
   };

@@ -53,6 +53,8 @@ import {
   upsertContactProfile,
 } from './services/contacts';
 import {
+  playAlarmTone,
+  setupPersistentAudioUnlock,
   startAlarmLoop,
   startTitleFlash,
   stopAlarmLoop,
@@ -199,6 +201,7 @@ export default function App() {
 
   const [duePopupItemId, setDuePopupItemId] = useState<string | null>(null);
   const [ringCount, setRingCount] = useState(1);
+  const [alarmAudioBlocked, setAlarmAudioBlocked] = useState(false);
   const [whatHappenedItemId, setWhatHappenedItemId] = useState<string | null>(null);
   const [drawerState, setDrawerState] = useState<{
     itemId: string;
@@ -237,7 +240,7 @@ export default function App() {
     if (!lastSeen) return [];
     const lastSeenMs = new Date(lastSeen).getTime();
     const nowMs = Date.now();
-    if (Number.isNaN(lastSeenMs) || nowMs - lastSeenMs < 20000) return [];
+    if (Number.isNaN(lastSeenMs) || nowMs - lastSeenMs < 120000) return [];
 
     const initialItems = loadItems();
     return initialItems
@@ -301,7 +304,7 @@ export default function App() {
           const lastSeen = loadLastSeenAt();
           const lastSeenMs = lastSeen ? new Date(lastSeen).getTime() : NaN;
           const nowMs = Date.now();
-          if (!Number.isNaN(lastSeenMs) && nowMs - lastSeenMs >= 20000) {
+          if (!Number.isNaN(lastSeenMs) && nowMs - lastSeenMs >= 120000) {
             const missedIds = decryptedItems
               .filter((it) => {
                 if (it.status === 'closed') return false;
@@ -449,13 +452,9 @@ export default function App() {
     };
   }, [user, registerCurrentDeviceSession, auditEvent, syncRetryNonce, reportSyncError]);
 
-  // Unlock Web Audio silently on first pointer interaction
+  // Keep Web Audio unlocked across gestures and OS suspension cycles
   useEffect(() => {
-    const unlockOnce = () => {
-      void unlockAudio();
-    };
-    window.addEventListener('pointerdown', unlockOnce, { once: true });
-    return () => window.removeEventListener('pointerdown', unlockOnce);
+    return setupPersistentAudioUnlock();
   }, []);
 
   // Track lastSeenAt so reopened sessions detect missed reminders accurately
@@ -594,16 +593,45 @@ export default function App() {
 
   useEffect(() => {
     checkDueReminders();
-    const timer = window.setInterval(checkDueReminders, 10000);
+    const pollTimer = window.setInterval(checkDueReminders, 5000);
+
+    const nowMs = Date.now();
+    let earliestFutureMs: number | null = null;
+    for (const item of items) {
+      if (item.status === 'closed' || missedItemIds.includes(item.id)) continue;
+      const dueMs = new Date(item.dueAt).getTime();
+      if (Number.isNaN(dueMs)) continue;
+      const notNotified =
+        !item.lastNotifiedAt || new Date(item.lastNotifiedAt).getTime() < dueMs;
+      if (!notNotified) continue;
+      if (dueMs > nowMs && (earliestFutureMs === null || dueMs < earliestFutureMs)) {
+        earliestFutureMs = dueMs;
+      }
+    }
+
+    const exactDelay =
+      earliestFutureMs !== null
+        ? Math.min(Math.max(50, earliestFutureMs - nowMs + 60), 2147483647)
+        : null;
+    const exactTimer =
+      exactDelay !== null ? window.setTimeout(checkDueReminders, exactDelay) : null;
+
     const onVisible = () => {
       if (document.visibilityState === 'visible') checkDueReminders();
     };
+    const onWake = () => checkDueReminders();
+
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onWake);
+    window.addEventListener('pageshow', onWake);
     return () => {
-      window.clearInterval(timer);
+      window.clearInterval(pollTimer);
+      if (exactTimer !== null) window.clearTimeout(exactTimer);
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onWake);
+      window.removeEventListener('pageshow', onWake);
     };
-  }, [checkDueReminders]);
+  }, [checkDueReminders, items, missedItemIds]);
 
   const handleCreateItems = useCallback(
     (drafts: ParsedReminderDraft[], rawUserMessage: string): ReminderItem[] => {
@@ -978,11 +1006,20 @@ export default function App() {
     [items, missedItemIds]
   );
 
+  // Keep service-worker scheduled push timers synced for upcoming active reminders
+  useEffect(() => {
+    if (!pushEnabled || pushPermission !== 'granted') return;
+    for (const item of activeItems) {
+      void schedulePushForReminder(item);
+    }
+  }, [activeItems, pushEnabled, pushPermission]);
+
   // Cute alarm loop + tab title flash while popup active
   useEffect(() => {
     if (!duePopupItem) {
       stopAlarmLoop();
       stopTitleFlash();
+      setAlarmAudioBlocked(false);
       return;
     }
 
@@ -992,6 +1029,8 @@ export default function App() {
       intensity: profile.alarmIntensity || 'gentle',
       soundEnabled: profile.soundEnabled,
       onRing: (n) => setRingCount(n),
+      onAudioBlocked: () => setAlarmAudioBlocked(true),
+      onAudioPlayed: () => setAlarmAudioBlocked(false),
     });
     startTitleFlash(duePopupItem.title);
 
@@ -2008,6 +2047,20 @@ export default function App() {
               item={duePopupItem}
               userProfile={profile}
               ringCount={ringCount}
+              audioBlocked={alarmAudioBlocked}
+              onRetrySound={() => {
+                void unlockAudio()
+                  .then(() =>
+                    playAlarmTone(profile.alarmTone || 'bubble_pop', {
+                      volume: profile.alarmVolume ?? 0.8,
+                      intensity: profile.alarmIntensity || 'gentle',
+                      rampFactor: 1,
+                    })
+                  )
+                  .then((ok) => {
+                    if (ok) setAlarmAudioBlocked(false);
+                  });
+              }}
               onDone={handleCompleteOrCheckIn}
               onSnooze={handleSnooze}
               onNeedsFollowUp={handleNeedsFollowUpFromPopup}

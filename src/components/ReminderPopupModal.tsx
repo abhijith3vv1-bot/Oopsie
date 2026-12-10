@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { BellRing, CalendarClock, Clock, MessageSquarePlus, Sparkles, X } from 'lucide-react';
+import { BellRing, CalendarClock, Clock, MessageSquarePlus, Sparkles, Volume2, X } from 'lucide-react';
 import type { ReminderItem, UserProfile } from '../types/reminder';
 import { checkRepeatedSnooze } from '../services/api';
 import { acquireWakeLock, releaseWakeLock, unlockAudio } from '../services/alarm';
@@ -11,6 +11,8 @@ interface ReminderPopupModalProps {
   item: ReminderItem;
   userProfile: UserProfile;
   ringCount?: number;
+  audioBlocked?: boolean;
+  onRetrySound?: () => void;
   onDone: (item: ReminderItem) => void;
   onSnooze: (item: ReminderItem, newDueIso: string, label: string) => void;
   onNeedsFollowUp: (item: ReminderItem) => void;
@@ -33,6 +35,8 @@ export function ReminderPopupModal({
   item,
   userProfile,
   ringCount = 1,
+  audioBlocked = false,
+  onRetrySound,
   onDone,
   onSnooze,
   onNeedsFollowUp,
@@ -171,6 +175,17 @@ export function ReminderPopupModal({
                 {item.category}
                 {item.followUpRule.enabled ? ' · Follow-up active' : ''}
               </p>
+            )}
+
+            {audioBlocked && userProfile.soundEnabled && onRetrySound && (
+              <button
+                type="button"
+                onClick={onRetrySound}
+                className="mt-1 min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/60 text-xs font-semibold text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 transition-colors"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                <span>Browser muted chime — Tap to ring</span>
+              </button>
             )}
           </div>
 
