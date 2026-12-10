@@ -10,7 +10,22 @@ import {
   requireVerifiedAuth,
   securityHeadersMiddleware,
   validateUploadedFilePayload,
+  verifyFirebaseIdTokenString,
 } from "./security.ts";
+import { classifyAdminFirestoreError } from "./firebaseAdmin.ts";
+import {
+  deleteUserPushSubscription,
+  deliverDueReminders,
+  getVapidPublicKey,
+  handleServerPushAction,
+  isVapidConfigured,
+  listUserPushSubscriptions,
+  saveUserPushSubscription,
+  sendTestWebPushToUser,
+  validatePushSubscriptionInput,
+  verifyCronSecretHeader,
+  verifyPushActionToken,
+} from "./pushService.ts";
 
 dotenv.config();
 
@@ -1142,10 +1157,198 @@ export function createApiApp() {
     res.json({ ok: true });
   });
 
-  // Strict CORS, Content-Type/key sanitization, rate limits, and verified Firebase Auth on all /api/* routes
+  // Strict CORS, Content-Type/key sanitization, rate limits
   app.use("/api", apiCorsMiddleware);
   app.use("/api", apiSanitizeAndContentTypeMiddleware);
+
+  // Public VAPID public key config endpoint (never exposes private key)
+  app.get("/api/push/config", (_req: Request, res: Response) => {
+    const publicKey = getVapidPublicKey();
+    res.json({
+      publicKey: publicKey || null,
+      configured: isVapidConfigured(),
+    });
+  });
+
+  // Server-side CRON_SECRET-protected due reminder delivery endpoint
+  const handleCronDueReminders = async (req: Request, res: Response) => {
+    const cronCheck = verifyCronSecretHeader(req.headers.authorization);
+    if (!cronCheck.ok) {
+      res.status(cronCheck.status).json({
+        error: cronCheck.error,
+        code: cronCheck.code,
+      });
+      return;
+    }
+
+    if (!isVapidConfigured()) {
+      res.status(503).json({
+        error: "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured on the server.",
+        code: "VAPID_NOT_CONFIGURED",
+      });
+      return;
+    }
+
+    try {
+      const summary = await deliverDueReminders(new Date());
+      res.json(summary);
+    } catch (err) {
+      const classified = classifyAdminFirestoreError(err);
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  };
+
+  app.get("/api/cron/due-reminders", handleCronDueReminders);
+  app.post("/api/cron/due-reminders", handleCronDueReminders);
+
+  // Background notification action handler (validates HMAC actionToken OR verified Firebase ID token)
+  app.post("/api/push/action", async (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      action?: string;
+      reminderId?: string;
+      actionToken?: string;
+    };
+
+    const action = body.action === "done" || body.action === "snooze-10" ? body.action : null;
+    if (!action) {
+      res.status(400).json({ error: "Unsupported notification action.", code: "INVALID_ACTION" });
+      return;
+    }
+
+    let uid: string | null = null;
+    let reminderId = typeof body.reminderId === "string" ? body.reminderId.trim() : "";
+
+    if (typeof body.actionToken === "string" && body.actionToken.trim()) {
+      const verifiedToken = verifyPushActionToken(body.actionToken.trim());
+      if (!verifiedToken) {
+        res.status(401).json({ error: "Invalid or expired action token.", code: "ACTION_TOKEN_INVALID" });
+        return;
+      }
+      uid = verifiedToken.uid;
+      reminderId = verifiedToken.reminderId;
+    } else {
+      const authHeader = req.headers.authorization || "";
+      if (authHeader.startsWith("Bearer ")) {
+        try {
+          const verifiedUser = await verifyFirebaseIdTokenString(authHeader.slice("Bearer ".length).trim());
+          uid = verifiedUser.uid;
+        } catch {
+          res.status(401).json({ error: "Unauthorized action request.", code: "AUTH_INVALID" });
+          return;
+        }
+      }
+    }
+
+    if (!uid) {
+      res.status(401).json({ error: "Missing action authentication.", code: "AUTH_REQUIRED" });
+      return;
+    }
+
+    if (!reminderId || reminderId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(reminderId)) {
+      res.status(400).json({ error: "Invalid reminderId.", code: "INVALID_REMINDER_ID" });
+      return;
+    }
+
+    try {
+      const result = await handleServerPushAction({ uid, reminderId, action });
+      if (!result.ok) {
+        res.status(404).json({ error: "Reminder not found.", code: "NOT_FOUND" });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      const classified = classifyAdminFirestoreError(err);
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  });
+
+  // Verified Firebase Auth required for all remaining /api/* routes
   app.use("/api", requireVerifiedAuth);
+
+  // Authenticated Push Subscription management & test push endpoints
+  app.get("/api/push/subscriptions", async (req: Request, res: Response) => {
+    try {
+      const subscriptions = await listUserPushSubscriptions(req.authUser!.uid);
+      res.json({ subscriptions });
+    } catch (err) {
+      const classified = classifyAdminFirestoreError(err);
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  });
+
+  app.post("/api/push/subscribe", async (req: Request, res: Response) => {
+    const check = validatePushSubscriptionInput((req.body || {}) as Record<string, unknown>);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error, code: "INVALID_PUSH_SUBSCRIPTION" });
+      return;
+    }
+    try {
+      const subscription = await saveUserPushSubscription(req.authUser!.uid, check.value);
+      res.json({ ok: true, subscription });
+    } catch (err) {
+      const classified = classifyAdminFirestoreError(err);
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  });
+
+  const handleUnsubscribe = async (req: Request, res: Response) => {
+    const body = (req.body || {}) as { subscriptionId?: string; endpoint?: string };
+    const subscriptionId =
+      (typeof req.query.subscriptionId === "string" && req.query.subscriptionId) ||
+      body.subscriptionId;
+    const endpoint =
+      (typeof req.query.endpoint === "string" && req.query.endpoint) ||
+      body.endpoint;
+
+    try {
+      const removed = await deleteUserPushSubscription(req.authUser!.uid, {
+        subscriptionId,
+        endpoint,
+      });
+      res.json({ ok: true, removed });
+    } catch (err) {
+      const classified = classifyAdminFirestoreError(err);
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  };
+
+  app.delete("/api/push/subscribe", handleUnsubscribe);
+  app.post("/api/push/unsubscribe", handleUnsubscribe);
+
+  app.post("/api/push/test", async (req: Request, res: Response) => {
+    if (!isVapidConfigured()) {
+      res.status(503).json({
+        error: "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured on the server.",
+        code: "VAPID_NOT_CONFIGURED",
+      });
+      return;
+    }
+    try {
+      const result = await sendTestWebPushToUser(req.authUser!.uid);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const classified = classifyAdminFirestoreError(err);
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  });
 
   // Authenticated file upload metadata & content security validator
   app.post("/api/connect/validate-file", (req: Request, res: Response) => {

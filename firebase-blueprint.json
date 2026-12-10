@@ -118,7 +118,19 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "reminderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
@@ -128,6 +140,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 280
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
         },
         "person": {
           "type": "string",
@@ -149,9 +165,21 @@
           "type": "string",
           "maxLength": 64
         },
+        "scheduledAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 64
+        },
         "status": {
           "type": "string",
           "enum": ["needs_action", "waiting", "closed"]
+        },
+        "snoozeUntil": {
+          "type": "string",
+          "maxLength": 64
         },
         "followUpRule": {
           "type": "object"
@@ -160,6 +188,14 @@
           "type": "integer"
         },
         "lastNotifiedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "notificationSentAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "claimLockUntil": {
           "type": "string",
           "maxLength": 64
         },
@@ -405,6 +441,154 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Web Push VAPID device subscription bound to a verified user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 2048
+        },
+        "keys": {
+          "type": "object"
+        },
+        "deviceLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "userAgent": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "failureCount": {
+          "type": "integer"
+        },
+        "lastSuccessAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "userId",
+        "endpoint",
+        "keys",
+        "deviceLabel",
+        "platform",
+        "enabled",
+        "failureCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NotificationLog": {
+      "title": "NotificationLog",
+      "description": "Server-generated Web Push delivery log per reminder and subscription (read-only to owner).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reminderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "subscriptionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["sent", "failed", "expired_removed", "skipped_duplicate", "test_sent"]
+        },
+        "scheduledFor": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "attemptCount": {
+          "type": "integer"
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "sentAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "userId",
+        "reminderId",
+        "status",
+        "attemptCount",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -415,6 +599,14 @@
     "/users/{userId}/reminders/{reminderId}": {
       "schema": { "$ref": "#/entities/Reminder" },
       "description": "User's personal reminders and chronological follow-up timelines."
+    },
+    "/users/{userId}/pushSubscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/PushSubscription" },
+      "description": "User's registered browser/PWA Web Push device subscriptions."
+    },
+    "/users/{userId}/notificationLogs/{logId}": {
+      "schema": { "$ref": "#/entities/NotificationLog" },
+      "description": "Server-written Web Push delivery logs readable only by the owner."
     },
     "/users/{userId}/sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/SecuritySession" },

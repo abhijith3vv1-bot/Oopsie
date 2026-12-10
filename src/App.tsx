@@ -66,11 +66,13 @@ import {
   disablePushNotifications,
   enablePushNotifications,
   getNotificationPermission,
+  isIOSHomeScreenRequired,
   isPushEnabled,
   isPushSupported,
   schedulePushForReminder,
   sendPushNotification,
   subscribeToPushState,
+  syncPushSubscription,
 } from './services/pushNotifications';
 import {
   formatDueLabel,
@@ -235,6 +237,10 @@ export default function App() {
     getNotificationPermission()
   );
   const [pushEnabled, setPushEnabled] = useState<boolean>(() => isPushEnabled());
+  const [pendingAlarmAction, setPendingAlarmAction] = useState<{
+    action: string;
+    itemId: string;
+  } | null>(null);
   const [missedItemIds, setMissedItemIds] = useState<string[]>(() => {
     const lastSeen = loadLastSeenAt();
     if (!lastSeen) return [];
@@ -248,8 +254,9 @@ export default function App() {
         if (it.status === 'closed') return false;
         const dueMs = new Date(it.dueAt).getTime();
         if (Number.isNaN(dueMs)) return false;
+        const effectiveNotified = it.notificationSentAt || it.lastNotifiedAt;
         const notNotifiedSinceDue =
-          !it.lastNotifiedAt || new Date(it.lastNotifiedAt).getTime() < dueMs;
+          !effectiveNotified || new Date(effectiveNotified).getTime() < dueMs;
         return dueMs > lastSeenMs && dueMs <= nowMs && notNotifiedSinceDue;
       })
       .map((it) => it.id);
@@ -277,6 +284,14 @@ export default function App() {
     syncPush();
     return subscribeToPushState(syncPush);
   }, []);
+
+  // Silently re-sync an already-granted Web Push subscription for signed-in users (never prompts permission)
+  useEffect(() => {
+    if (!user?.uid) return;
+    if (getNotificationPermission() === 'granted' && isPushEnabled()) {
+      void syncPushSubscription(undefined, user.uid);
+    }
+  }, [user?.uid, pushEnabled, pushPermission]);
 
   // Close notification popover on outside click
   useEffect(() => {
@@ -310,8 +325,9 @@ export default function App() {
                 if (it.status === 'closed') return false;
                 const dueMs = new Date(it.dueAt).getTime();
                 if (Number.isNaN(dueMs)) return false;
+                const effectiveNotified = it.notificationSentAt || it.lastNotifiedAt;
                 const notNotifiedSinceDue =
-                  !it.lastNotifiedAt || new Date(it.lastNotifiedAt).getTime() < dueMs;
+                  !effectiveNotified || new Date(effectiveNotified).getTime() < dueMs;
                 return dueMs > lastSeenMs && dueMs <= nowMs && notNotifiedSinceDue;
               })
               .map((it) => it.id);
@@ -546,8 +562,9 @@ export default function App() {
       if (missedItemIds.includes(item.id)) return false;
       const dueMs = new Date(item.dueAt).getTime();
       if (Number.isNaN(dueMs) || dueMs > now) return false;
-      if (!item.lastNotifiedAt) return true;
-      return new Date(item.lastNotifiedAt).getTime() < dueMs;
+      const effectiveNotified = item.notificationSentAt || item.lastNotifiedAt;
+      if (!effectiveNotified) return true;
+      return new Date(effectiveNotified).getTime() < dueMs;
     });
 
     if (!dueCandidate) return;
@@ -556,6 +573,7 @@ export default function App() {
     const updatedDueItem: ReminderItem = {
       ...dueCandidate,
       lastNotifiedAt: nowIso,
+      notificationSentAt: nowIso,
       timeline: [
         ...dueCandidate.timeline,
         {
@@ -577,9 +595,11 @@ export default function App() {
     void sendPushNotification({
       itemId: dueCandidate.id,
       title: `Oopsie: ${dueCandidate.title}`,
-      body: dueCandidate.person
-        ? `Follow-up with ${dueCandidate.person} — what happened?`
-        : 'Tap to record what happened next or snooze.',
+      body:
+        dueCandidate.description ||
+        (dueCandidate.person
+          ? `Follow-up with ${dueCandidate.person} — what happened?`
+          : 'Tap to record what happened next or snooze.'),
     });
   }, [
     items,
@@ -601,8 +621,9 @@ export default function App() {
       if (item.status === 'closed' || missedItemIds.includes(item.id)) continue;
       const dueMs = new Date(item.dueAt).getTime();
       if (Number.isNaN(dueMs)) continue;
+      const effectiveNotified = item.notificationSentAt || item.lastNotifiedAt;
       const notNotified =
-        !item.lastNotifiedAt || new Date(item.lastNotifiedAt).getTime() < dueMs;
+        !effectiveNotified || new Date(effectiveNotified).getTime() < dueMs;
       if (!notNotified) continue;
       if (dueMs > nowMs && (earliestFutureMs === null || dueMs < earliestFutureMs)) {
         earliestFutureMs = dueMs;
@@ -636,32 +657,44 @@ export default function App() {
   const handleCreateItems = useCallback(
     (drafts: ParsedReminderDraft[], rawUserMessage: string): ReminderItem[] => {
       const nowIso = new Date().toISOString();
-      const created: ReminderItem[] = drafts.map((d) => ({
-        id: crypto.randomUUID(),
-        title: d.title,
-        person: d.person ?? null,
-        project: d.project ?? null,
-        category: d.category,
-        priority: d.priority,
-        dueAt: d.dueAtIso,
-        status: d.initialStatus,
-        followUpRule: d.followUpRule,
-        snoozeCount: 0,
-        lastNotifiedAt: null,
-        lastActivityAt: nowIso,
-        createdAt: nowIso,
-        closedAt: null,
-        timeline: [
-          {
-            id: crypto.randomUUID(),
-            type: 'created',
-            text: rawUserMessage.trim()
-              ? rawUserMessage.trim()
-              : `Reminder created: ${d.title}`,
-            timestamp: nowIso,
-          },
-        ],
-      }));
+      const tz =
+        profile.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      const created: ReminderItem[] = drafts.map((d) => {
+        const id = crypto.randomUUID();
+        const descriptionText = rawUserMessage.trim() ? rawUserMessage.trim() : d.title;
+        return {
+          id,
+          reminderId: id,
+          userId: user?.uid || 'local',
+          title: d.title,
+          description: descriptionText,
+          person: d.person ?? null,
+          project: d.project ?? null,
+          category: d.category,
+          priority: d.priority,
+          dueAt: d.dueAtIso,
+          scheduledAt: d.dueAtIso,
+          timezone: tz,
+          status: d.initialStatus,
+          followUpRule: d.followUpRule,
+          snoozeCount: 0,
+          snoozeUntil: null,
+          notificationSentAt: null,
+          lastNotifiedAt: null,
+          claimLockUntil: null,
+          lastActivityAt: nowIso,
+          createdAt: nowIso,
+          closedAt: null,
+          timeline: [
+            {
+              id: crypto.randomUUID(),
+              type: 'created',
+              text: descriptionText,
+              timestamp: nowIso,
+            },
+          ],
+        };
+      });
 
       setItems((prev) => [...created, ...prev]);
 
@@ -711,7 +744,17 @@ export default function App() {
       const snoozedItem: ReminderItem = {
         ...item,
         dueAt: newDueIso,
+        scheduledAt: newDueIso,
+        snoozeUntil: newDueIso,
+        timezone:
+          item.timezone ||
+          profile.timezone ||
+          Intl.DateTimeFormat().resolvedOptions().timeZone ||
+          'UTC',
         snoozeCount: item.snoozeCount + 1,
+        notificationSentAt: null,
+        lastNotifiedAt: null,
+        claimLockUntil: null,
         lastActivityAt: nowIso,
         timeline: [
           ...item.timeline,
@@ -733,7 +776,7 @@ export default function App() {
       void cancelScheduledPush(item.id).then(() => schedulePushForReminder(snoozedItem));
       showToast(`Got it, I'll check back with you (${label.toLowerCase()}).`);
     },
-    [showToast, user, reportSyncError]
+    [showToast, user, profile.timezone, reportSyncError]
   );
 
   const handleSnoozeQuick = useCallback(
@@ -778,14 +821,38 @@ export default function App() {
 
   const handleUpdateItem = useCallback(
     (updated: ReminderItem, closedJustNow?: boolean) => {
-      setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+      const prevItem = items.find((it) => it.id === updated.id);
+      const dueChanged = prevItem ? prevItem.dueAt !== updated.dueAt : false;
+      const normalizedUpdated: ReminderItem = {
+        ...updated,
+        reminderId: updated.reminderId || updated.id,
+        userId: updated.userId || user?.uid || 'local',
+        scheduledAt: updated.dueAt,
+        timezone:
+          updated.timezone ||
+          profile.timezone ||
+          Intl.DateTimeFormat().resolvedOptions().timeZone ||
+          'UTC',
+        ...(dueChanged
+          ? {
+              snoozeUntil: null,
+              notificationSentAt: null,
+              lastNotifiedAt: null,
+              claimLockUntil: null,
+            }
+          : {}),
+      };
+
+      setItems((prev) => prev.map((it) => (it.id === updated.id ? normalizedUpdated : it)));
       if (user) {
-        void saveCloudReminder(user.uid, updated).catch(reportSyncError);
+        void saveCloudReminder(user.uid, normalizedUpdated).catch(reportSyncError);
       }
-      if (updated.status === 'closed') {
-        void cancelScheduledPush(updated.id);
+      if (normalizedUpdated.status === 'closed') {
+        void cancelScheduledPush(normalizedUpdated.id);
       } else {
-        void cancelScheduledPush(updated.id).then(() => schedulePushForReminder(updated));
+        void cancelScheduledPush(normalizedUpdated.id).then(() =>
+          schedulePushForReminder(normalizedUpdated)
+        );
       }
       if (closedJustNow) {
         const nextProfile = recordLoopClosed(profile);
@@ -800,7 +867,7 @@ export default function App() {
         showToast('Follow-up updated and saved to timeline.');
       }
     },
-    [user, profile, reportSyncError, showToast]
+    [items, user, profile, reportSyncError, showToast]
   );
 
   const confirmDeleteItem = () => {
@@ -892,6 +959,16 @@ export default function App() {
       updated = {
         ...updated,
         dueAt: nextDue,
+        scheduledAt: nextDue,
+        snoozeUntil: update.updateType === 'snooze' ? nextDue : null,
+        timezone:
+          updated.timezone ||
+          profile.timezone ||
+          Intl.DateTimeFormat().resolvedOptions().timeZone ||
+          'UTC',
+        notificationSentAt: null,
+        lastNotifiedAt: null,
+        claimLockUntil: null,
         snoozeCount: update.updateType === 'snooze' ? updated.snoozeCount + 1 : updated.snoozeCount,
         timeline: [
           ...updated.timeline,
@@ -913,9 +990,20 @@ export default function App() {
       };
       showToast(`Updated "${target.title}".`);
     } else {
+      const dueChanged = Boolean(update.newDueAtIso && update.newDueAtIso !== updated.dueAt);
+      const nextDue = update.newDueAtIso || updated.dueAt;
       updated = {
         ...updated,
-        dueAt: update.newDueAtIso || updated.dueAt,
+        dueAt: nextDue,
+        scheduledAt: nextDue,
+        ...(dueChanged
+          ? {
+              snoozeUntil: null,
+              notificationSentAt: null,
+              lastNotifiedAt: null,
+              claimLockUntil: null,
+            }
+          : {}),
         timeline: [
           ...updated.timeline,
           {
@@ -1046,12 +1134,24 @@ export default function App() {
     profile.soundEnabled,
   ]);
 
-  // Handle notification action clicks from Service Worker
+  // Handle notification action clicks from Service Worker or cold-start launch URLs
   const handleNotificationAction = useCallback(
-    (action: string, itemId?: string) => {
-      if (!itemId || itemId === 'test-alarm') return;
+    (action: string, itemId?: string, handledByServer?: boolean): boolean => {
+      if (!itemId || itemId === 'test-alarm') return true;
+      if (handledByServer && (action === 'done' || action === 'snooze-10')) {
+        setDuePopupItemId(null);
+        setMissedItemIds((prev) => prev.filter((id) => id !== itemId));
+        setAssistantMood(action === 'done' ? 'happy' : 'idle');
+        showToast(
+          action === 'done'
+            ? 'Reminder marked completed.'
+            : 'Reminder snoozed for 10 minutes.'
+        );
+        return true;
+      }
+
       const target = items.find((i) => i.id === itemId);
-      if (!target) return;
+      if (!target) return false;
 
       if (action === 'done') {
         handleCompleteOrCheckIn(target);
@@ -1059,29 +1159,38 @@ export default function App() {
         const nextIso = new Date(Date.now() + 10 * 60000).toISOString();
         handleSnooze(target, nextIso, '10 min');
       } else {
-        setDuePopupItemId(target.id);
+        setDrawerState({ itemId: target.id, triggerCheckIn: false });
       }
+      return true;
     },
-    [items, handleCompleteOrCheckIn, handleSnooze]
+    [items, handleCompleteOrCheckIn, handleSnooze, showToast]
   );
 
   useEffect(() => {
     if (!('serviceWorker' in navigator)) return;
     const onSwMessage = (event: MessageEvent) => {
       if (event.data?.type === 'OOPSIE_NOTIFICATION_ACTION') {
-        handleNotificationAction(event.data.action, event.data.itemId);
+        handleNotificationAction(
+          event.data.action,
+          event.data.itemId,
+          Boolean(event.data.handledByServer)
+        );
+      } else if (event.data?.type === 'OOPSIE_PUSH_SUBSCRIPTION_CHANGED') {
+        if (getNotificationPermission() === 'granted' && isPushEnabled()) {
+          void syncPushSubscription(undefined, user?.uid);
+        }
       }
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
-  }, [handleNotificationAction]);
+  }, [handleNotificationAction, user?.uid]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const alarmAction = params.get('alarmAction');
     const itemId = params.get('itemId');
     if (alarmAction && itemId) {
-      handleNotificationAction(alarmAction, itemId);
+      setPendingAlarmAction({ action: alarmAction, itemId });
       window.history.replaceState({}, '', window.location.pathname);
       return;
     }
@@ -1100,7 +1209,18 @@ export default function App() {
       setActiveTab('connect');
       window.history.replaceState({}, '', window.location.pathname);
     }
-  }, [handleNotificationAction]);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingAlarmAction) return;
+    const handled = handleNotificationAction(
+      pendingAlarmAction.action,
+      pendingAlarmAction.itemId
+    );
+    if (handled) {
+      setPendingAlarmAction(null);
+    }
+  }, [pendingAlarmAction, handleNotificationAction]);
 
   const drawerItem = useMemo(
     () => (drawerState ? items.find((i) => i.id === drawerState.itemId) ?? null : null),
@@ -1162,7 +1282,7 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-[100dvh] bg-[#FAF9FC] dark:bg-[#12101A] text-[#24212B] dark:text-[#F5F3FA] flex">
+    <div className="min-h-[100dvh] bg-[#FAF9FC] dark:bg-[#12101A] text-[#24212B] dark:text-[#F5F3FA] flex overflow-x-hidden">
       {/* Desktop Collapsible Sidebar */}
       <aside
         aria-label="Primary sidebar navigation"
@@ -1466,25 +1586,27 @@ export default function App() {
                         </div>
                       )}
 
-                      {isPushSupported() && (
+                      {(isPushSupported() || isIOSHomeScreenRequired()) && (
                         <div className="pt-2.5 border-t border-[#EFEBF7] dark:border-[#2C2740] flex items-center justify-between gap-2">
                           <span className="text-[11px] text-[#666173] dark:text-[#A7A2B8]">
-                            {pushPermission === 'denied'
-                              ? 'Push alerts blocked in browser'
-                              : pushPermission === 'granted' && pushEnabled
-                                ? 'Push notifications active'
-                                : 'Push notifications off'}
+                            {isIOSHomeScreenRequired()
+                              ? 'Add to iPhone Home Screen for Web Push'
+                              : pushPermission === 'denied'
+                                ? 'Push alerts blocked in browser'
+                                : pushPermission === 'granted' && pushEnabled
+                                  ? 'Push notifications active'
+                                  : 'Push notifications off'}
                           </span>
-                          {pushPermission !== 'denied' && (
+                          {pushPermission !== 'denied' && !isIOSHomeScreenRequired() && (
                             <button
                               type="button"
                               onClick={() => {
                                 if (pushPermission === 'granted' && pushEnabled) {
-                                  void disablePushNotifications().then(() =>
-                                    showToast('Push notifications paused on this device.')
+                                  void disablePushNotifications(user?.uid).then(() =>
+                                    showToast('Push notifications disabled on this device.')
                                   );
                                 } else {
-                                  void enablePushNotifications().then((res) => {
+                                  void enablePushNotifications(user?.uid).then((res) => {
                                     if (res.granted) {
                                       showToast('Push notifications enabled.');
                                       void sendPushNotification({
@@ -1505,7 +1627,9 @@ export default function App() {
                                   : 'bg-[#7657D5] hover:bg-[#6546C4] text-white'
                               }`}
                             >
-                              {pushPermission === 'granted' && pushEnabled ? 'Pause push' : 'Enable push'}
+                              {pushPermission === 'granted' && pushEnabled
+                                ? 'Disable push'
+                                : 'Enable Notifications'}
                             </button>
                           )}
                         </div>

@@ -143,17 +143,25 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id',
+          'reminderId',
           'ownerId',
+          'userId',
           'title',
+          'description',
           'person',
           'project',
           'category',
           'priority',
           'dueAt',
+          'scheduledAt',
+          'timezone',
           'status',
+          'snoozeUntil',
           'followUpRule',
           'snoozeCount',
           'lastNotifiedAt',
+          'notificationSentAt',
+          'claimLockUntil',
           'lastActivityAt',
           'reminderCreatedAt',
           'closedAt',
@@ -165,13 +173,16 @@ service cloud.firestore {
         && data.id.size() <= 128
         && data.id == reminderId
         && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('reminderId' in data) || (data.reminderId is string && data.reminderId == reminderId && data.reminderId.size() <= 128))
         && data.ownerId is string
         && data.ownerId.size() <= 128
         && data.ownerId == userId
         && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('userId' in data) || (data.userId is string && data.userId == userId && data.userId.size() <= 128))
         && data.title is string
         && data.title.size() >= 1
         && data.title.size() <= 280
+        && (!('description' in data) || isNullableString(data.description, 1000))
         && (!('person' in data) || isNullableString(data.person, 120))
         && (!('project' in data) || isNullableString(data.project, 120))
         && data.category is string
@@ -181,13 +192,18 @@ service cloud.firestore {
         && data.dueAt is string
         && data.dueAt.size() >= 1
         && data.dueAt.size() <= 64
+        && (!('scheduledAt' in data) || isNullableString(data.scheduledAt, 64))
+        && (!('timezone' in data) || isNullableString(data.timezone, 64))
         && data.status is string
         && data.status in ['needs_action', 'waiting', 'closed']
+        && (!('snoozeUntil' in data) || isNullableString(data.snoozeUntil, 64))
         && isValidFollowUpRule(data.followUpRule)
         && data.snoozeCount is int
         && data.snoozeCount >= 0
         && data.snoozeCount <= 10000
         && (!('lastNotifiedAt' in data) || isNullableString(data.lastNotifiedAt, 64))
+        && (!('notificationSentAt' in data) || isNullableString(data.notificationSentAt, 64))
+        && (!('claimLockUntil' in data) || isNullableString(data.claimLockUntil, 64))
         && data.lastActivityAt is string
         && data.lastActivityAt.size() <= 64
         && data.reminderCreatedAt is string
@@ -196,6 +212,81 @@ service cloud.firestore {
         && data.timeline is list
         && data.timeline.size() <= 200
         && (data.timeline.size() == 0 || (data.timeline[0] is map && data.timeline[0].keys().hasAll(['id', 'type', 'text', 'timestamp'])))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPushKeys(keysMap) {
+      return keysMap is map
+        && keysMap.keys().hasAll(['p256dh', 'auth'])
+        && keysMap.keys().hasOnly(['p256dh', 'auth'])
+        && keysMap.p256dh is string
+        && keysMap.p256dh.size() >= 1
+        && keysMap.p256dh.size() <= 512
+        && keysMap.auth is string
+        && keysMap.auth.size() >= 1
+        && keysMap.auth.size() <= 256;
+    }
+
+    function isValidPushSubscription(data, userId, subscriptionId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'userId',
+          'endpoint',
+          'keys',
+          'deviceLabel',
+          'platform',
+          'enabled',
+          'failureCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'userId',
+          'endpoint',
+          'keys',
+          'deviceLabel',
+          'platform',
+          'userAgent',
+          'enabled',
+          'failureCount',
+          'lastSuccessAt',
+          'lastError',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == subscriptionId
+        && data.id.size() <= 128
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId is string
+        && data.userId == userId
+        && data.userId.size() <= 128
+        && data.endpoint is string
+        && data.endpoint.size() >= 10
+        && data.endpoint.size() <= 2048
+        && data.endpoint.matches('^https://.+')
+        && isValidPushKeys(data.keys)
+        && data.deviceLabel is string
+        && data.deviceLabel.size() >= 1
+        && data.deviceLabel.size() <= 120
+        && data.platform is string
+        && data.platform.size() >= 1
+        && data.platform.size() <= 40
+        && (!('userAgent' in data) || isNullableString(data.userAgent, 256))
+        && data.enabled is bool
+        && data.failureCount is int
+        && data.failureCount >= 0
+        && data.failureCount <= 1000
+        && (!('lastSuccessAt' in data) || isNullableString(data.lastSuccessAt, 64))
+        && (!('lastError' in data) || isNullableString(data.lastError, 240))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -424,16 +515,23 @@ service cloud.firestore {
           && existing().ownerId == request.auth.uid
           && (
             incoming().diff(existing()).affectedKeys().hasOnly([
+              'reminderId',
+              'userId',
               'title',
+              'description',
               'person',
               'project',
               'category',
               'priority',
               'dueAt',
+              'scheduledAt',
+              'timezone',
               'status',
+              'snoozeUntil',
               'followUpRule',
               'snoozeCount',
               'lastNotifiedAt',
+              'notificationSentAt',
               'lastActivityAt',
               'closedAt',
               'timeline',
@@ -444,6 +542,62 @@ service cloud.firestore {
           && isValidId(reminderId)
           && isVerifiedOwner(userId)
           && (!('ownerId' in existing()) || existing().ownerId == request.auth.uid);
+      }
+
+      match /pushSubscriptions/{subscriptionId} {
+        allow get: if isValidId(userId)
+          && isValidId(subscriptionId)
+          && isVerifiedOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(subscriptionId)
+          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidPushSubscription(incoming(), userId, subscriptionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(subscriptionId)
+          && isVerifiedOwner(userId)
+          && isValidPushSubscription(incoming(), userId, subscriptionId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().ownerId == request.auth.uid
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'endpoint',
+              'keys',
+              'deviceLabel',
+              'platform',
+              'userAgent',
+              'enabled',
+              'failureCount',
+              'lastSuccessAt',
+              'lastError',
+              'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId)
+          && isValidId(subscriptionId)
+          && isVerifiedOwner(userId)
+          && (!('ownerId' in existing()) || existing().ownerId == request.auth.uid);
+      }
+
+      match /notificationLogs/{logId} {
+        allow get: if isValidId(userId)
+          && isValidId(logId)
+          && isVerifiedOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if false;
+        allow update: if false;
+        allow delete: if false;
       }
 
       match /sessions/{sessionId} {

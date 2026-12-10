@@ -39,14 +39,20 @@ self.addEventListener('push', (event) => {
     itemId: '',
     tag: 'oopsie-push',
     url: '/',
+    actionToken: null,
   };
 
   if (event.data) {
     try {
       const parsed = event.data.json();
+      const rawTitle =
+        parsed?.title || (parsed?.reminderTitle ? `Oopsie: ${parsed.reminderTitle}` : payload.title);
+      const rawBody = parsed?.body || parsed?.description || payload.body;
       payload = {
         ...payload,
         ...parsed,
+        title: String(rawTitle).startsWith('Oopsie') ? String(rawTitle) : `Oopsie: ${rawTitle}`,
+        body: String(rawBody),
       };
     } catch {
       const text = event.data.text();
@@ -65,6 +71,7 @@ self.addEventListener('push', (event) => {
       data: {
         itemId: payload.itemId || '',
         url: payload.url || '/',
+        actionToken: payload.actionToken || null,
       },
       actions: [
         { action: 'done', title: 'Done' },
@@ -152,9 +159,37 @@ self.addEventListener('notificationclick', (event) => {
   const action = event.action || 'open';
   const itemId = event.notification.data?.itemId || '';
   const customUrl = event.notification.data?.url || '/';
+  const actionToken = event.notification.data?.actionToken || null;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
+      if ((action === 'done' || action === 'snooze-10') && itemId && actionToken) {
+        try {
+          const actionRes = await fetch('/api/push/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action,
+              reminderId: itemId,
+              actionToken,
+            }),
+          });
+          if (actionRes.ok) {
+            if (clientList.length > 0) {
+              clientList[0].postMessage({
+                type: 'OOPSIE_NOTIFICATION_ACTION',
+                action,
+                itemId,
+                handledByServer: true,
+              });
+            }
+            return;
+          }
+        } catch {
+          // Fall through to opening client window
+        }
+      }
+
       for (const client of clientList) {
         if ('focus' in client) {
           await client.focus();

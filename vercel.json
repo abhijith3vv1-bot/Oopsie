@@ -5,13 +5,32 @@
       "destination": "/api/index.ts"
     },
     {
-      "source": "/((?!api/|assets/|manifest\\.webmanifest|sw\\.js|workbox-.*|icon\\.svg|apple-touch-icon\\.png|pwa-.*).*)",
+      "source": "/((?!api/|assets/|manifest\\.webmanifest|sw\\.js|push-sw\\.js|offline\\.html|workbox-.*|icon\\.svg|apple-touch-icon\\.png|pwa-.*).*)",
       "destination": "/index.html"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/due-reminders",
+      "schedule": "0 9 * * *"
     }
   ],
   "headers": [
     {
       "source": "/sw.js",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        },
+        {
+          "key": "Service-Worker-Allowed",
+          "value": "/"
+        }
+      ]
+    },
+    {
+      "source": "/push-sw.js",
       "headers": [
         {
           "key": "Cache-Control",

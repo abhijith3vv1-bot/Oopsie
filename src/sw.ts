@@ -37,6 +37,7 @@ interface SWMessageEvent extends SWExtendableEvent {
 interface SWNotificationData {
   itemId?: string;
   url?: string;
+  actionToken?: string | null;
 }
 
 interface SWNotification {
@@ -104,7 +105,7 @@ interface SWGlobalScope {
 }
 
 const sw = self as unknown as SWGlobalScope;
-const CACHE_NAME = 'oopsie-shell-v3';
+const CACHE_NAME = 'oopsie-shell-v4';
 
 // vite-plugin-pwa injects static app-shell precache entries here during build
 const injectedManifest: Array<PrecacheEntry | string> = self.__WB_MANIFEST || [];
@@ -112,6 +113,7 @@ const PRECACHE_URLS = Array.from(
   new Set([
     '/',
     '/index.html',
+    '/offline.html',
     '/manifest.webmanifest',
     '/icon.svg',
     '/pwa-192x192.png',
@@ -313,6 +315,7 @@ sw.addEventListener('fetch', (event) => {
           return (
             (await caches.match('/')) ||
             (await caches.match('/index.html')) ||
+            (await caches.match('/offline.html')) ||
             Response.error()
           );
         })
@@ -342,11 +345,15 @@ sw.addEventListener('fetch', (event) => {
 
 sw.addEventListener('push', (event) => {
   let payload: {
+    appName?: string;
     title: string;
+    reminderTitle?: string;
+    description?: string;
     body: string;
     itemId: string;
     tag?: string;
     url?: string;
+    actionToken?: string | null;
   } = {
     title: 'Oopsie Reminder',
     body: 'Tap to check your follow-up.',
@@ -357,12 +364,28 @@ sw.addEventListener('push', (event) => {
     try {
       const parsed = event.data.json() as Partial<typeof payload>;
       if (parsed && typeof parsed === 'object') {
+        const rawTitle =
+          typeof parsed.title === 'string' && parsed.title
+            ? parsed.title
+            : typeof parsed.reminderTitle === 'string' && parsed.reminderTitle
+              ? `Oopsie: ${parsed.reminderTitle}`
+              : payload.title;
+        const rawBody =
+          typeof parsed.body === 'string' && parsed.body
+            ? parsed.body
+            : typeof parsed.description === 'string' && parsed.description
+              ? parsed.description
+              : payload.body;
         payload = {
-          title: typeof parsed.title === 'string' && parsed.title ? parsed.title : payload.title,
-          body: typeof parsed.body === 'string' && parsed.body ? parsed.body : payload.body,
+          appName: typeof parsed.appName === 'string' ? parsed.appName : 'Oopsie',
+          title: rawTitle.startsWith('Oopsie') ? rawTitle : `Oopsie: ${rawTitle}`,
+          reminderTitle: typeof parsed.reminderTitle === 'string' ? parsed.reminderTitle : undefined,
+          description: typeof parsed.description === 'string' ? parsed.description : undefined,
+          body: rawBody,
           itemId: typeof parsed.itemId === 'string' ? parsed.itemId : '',
           tag: typeof parsed.tag === 'string' ? parsed.tag : undefined,
           url: typeof parsed.url === 'string' ? parsed.url : undefined,
+          actionToken: typeof parsed.actionToken === 'string' ? parsed.actionToken : null,
         };
       }
     } catch {
@@ -388,6 +411,7 @@ sw.addEventListener('push', (event) => {
       data: {
         itemId: payload.itemId,
         url,
+        actionToken: payload.actionToken || null,
       },
       actions: [
         { action: 'done', title: 'Done' },
@@ -407,6 +431,15 @@ sw.addEventListener('pushsubscriptionchange', (event) => {
         userVisibleOnly: true,
         applicationServerKey: key,
       })
+      .then(async (newSub) => {
+        const clientList = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of clientList) {
+          client.postMessage({
+            type: 'OOPSIE_PUSH_SUBSCRIPTION_CHANGED',
+            subscription: newSub.toJSON(),
+          });
+        }
+      })
       .catch(() => {})
   );
 });
@@ -416,9 +449,37 @@ sw.addEventListener('notificationclick', (event) => {
   const action = event.action || 'open';
   const itemId = event.notification.data?.itemId || '';
   const customUrl = event.notification.data?.url || '/';
+  const actionToken = event.notification.data?.actionToken || null;
 
   event.waitUntil(
     sw.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
+      if ((action === 'done' || action === 'snooze-10') && itemId && actionToken) {
+        try {
+          const actionRes = await fetch('/api/push/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action,
+              reminderId: itemId,
+              actionToken,
+            }),
+          });
+          if (actionRes.ok) {
+            if (clientList.length > 0) {
+              clientList[0].postMessage({
+                type: 'OOPSIE_NOTIFICATION_ACTION',
+                action,
+                itemId,
+                handledByServer: true,
+              });
+            }
+            return;
+          }
+        } catch {
+          // Fall back to opening the app window to handle action locally/online
+        }
+      }
+
       for (const client of clientList) {
         if ('focus' in client) {
           await client.focus();

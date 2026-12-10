@@ -121,6 +121,32 @@ export const ADVERSARIAL_FIRESTORE_CASES: AdversarialRuleCase[] = [
     payload: { revoked: true },
   },
   {
+    id: 'DD-13',
+    scenario: 'Cross-user push subscription list/read (Bob reading Alice subscriptions)',
+    actor: { uid: 'bob', emailVerified: true },
+    operation: 'list',
+    path: '/users/alice/pushSubscriptions',
+    expected: 'DENY',
+  },
+  {
+    id: 'DD-14',
+    scenario: 'Non-HTTPS endpoint rejected on pushSubscription create',
+    actor: { uid: 'bob', emailVerified: true },
+    operation: 'create',
+    path: '/users/bob/pushSubscriptions/sub-1',
+    expected: 'DENY',
+    payload: { id: 'sub-1', ownerId: 'bob', userId: 'bob', endpoint: 'http://insecure.example/push' },
+  },
+  {
+    id: 'DD-15',
+    scenario: 'Client spoofing notificationLogs write denied even for owner',
+    actor: { uid: 'bob', emailVerified: true },
+    operation: 'create',
+    path: '/users/bob/notificationLogs/n-1',
+    expected: 'DENY',
+    payload: { id: 'n-1', ownerId: 'bob', userId: 'bob', reminderId: 'rem-1', status: 'sent' },
+  },
+  {
     id: 'ALLOW-01',
     scenario: 'Verified owner reads own reminders with ownerId filter',
     actor: { uid: 'alice', emailVerified: true },
@@ -128,4 +154,13 @@ export const ADVERSARIAL_FIRESTORE_CASES: AdversarialRuleCase[] = [
     path: '/users/alice/reminders',
     expected: 'ALLOW',
   },
+  {
+    id: 'ALLOW-02',
+    scenario: 'Verified owner lists own pushSubscriptions with ownerId filter',
+    actor: { uid: 'alice', emailVerified: true },
+    operation: 'list',
+    path: '/users/alice/pushSubscriptions',
+    expected: 'ALLOW',
+  },
 ];
+

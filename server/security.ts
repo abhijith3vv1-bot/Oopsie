@@ -262,7 +262,7 @@ export function apiCorsMiddleware(req: Request, res: Response, next: NextFunctio
     }
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Oopsie-AI-Paused");
   }
 
@@ -324,7 +324,11 @@ export function apiSanitizeAndContentTypeMiddleware(
 
   if (req.method === "POST") {
     const contentType = req.headers["content-type"] || "";
-    if (!contentType.toLowerCase().includes("application/json")) {
+    const contentLength = Number(req.headers["content-length"] || "0");
+    const isEmptyCronPost =
+      req.path === "/cron/due-reminders" && !contentType && (!req.headers["content-length"] || contentLength === 0);
+
+    if (!isEmptyCronPost && !contentType.toLowerCase().includes("application/json")) {
       res.status(415).json({
         error: "Content-Type must be application/json.",
         code: "UNSUPPORTED_MEDIA_TYPE",

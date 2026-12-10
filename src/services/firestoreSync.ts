@@ -20,7 +20,9 @@ import type {
   AuditEventType,
   AuditLogRecord,
   ContactProfile,
+  NotificationLogRecord,
   PrivacySettingsRecord,
+  PushSubscriptionRecord,
   ReminderCategory,
   ReminderItem,
   ReminderPriority,
@@ -179,22 +181,44 @@ function buildReminderWriteData(uid: string, item: ReminderItem, isCreate: boole
     typeof intervalRaw === 'number' && !Number.isNaN(intervalRaw)
       ? Math.max(0, Math.min(3650, intervalRaw))
       : null;
+  const resolvedId = safeId(item.id);
+  const resolvedUid = safeId(uid);
+  const dueIso = String(item.dueAt || new Date().toISOString()).slice(0, 64);
+  const detectedTz =
+    item.timezone ||
+    (typeof Intl !== 'undefined'
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone
+      : null) ||
+    'UTC';
+  const resolvedNotified = clampString(item.notificationSentAt ?? item.lastNotifiedAt, 64);
 
   const data: Record<string, unknown> = {
+    reminderId: resolvedId,
+    userId: resolvedUid,
     title: (String(item.title || 'Untitled reminder').trim() || 'Untitled reminder').slice(0, 280),
+    description: clampString(
+      item.description ??
+        item.followUpRule?.description ??
+        (item.person ? `Follow-up with ${item.person}` : null),
+      1000
+    ),
     person: clampString(item.person, 120),
     project: clampString(item.project, 120),
     category: safeCategory,
     priority: safePriority,
-    dueAt: String(item.dueAt || new Date().toISOString()).slice(0, 64),
+    dueAt: dueIso,
+    scheduledAt: String(item.scheduledAt || dueIso).slice(0, 64),
+    timezone: clampString(detectedTz, 64),
     status: safeStatus,
+    snoozeUntil: clampString(item.snoozeUntil, 64),
     followUpRule: {
       enabled: Boolean(item.followUpRule?.enabled),
       intervalDays: cleanInterval,
       description: clampString(item.followUpRule?.description, 200),
     },
     snoozeCount: Math.max(0, Math.min(10000, Math.round(Number(item.snoozeCount || 0)))),
-    lastNotifiedAt: clampString(item.lastNotifiedAt, 64),
+    lastNotifiedAt: resolvedNotified,
+    notificationSentAt: resolvedNotified,
     lastActivityAt: String(item.lastActivityAt || new Date().toISOString()).slice(0, 64),
     closedAt: clampString(item.closedAt, 64),
     timeline: sanitizeTimeline(item.timeline),
@@ -202,8 +226,8 @@ function buildReminderWriteData(uid: string, item: ReminderItem, isCreate: boole
   };
 
   if (isCreate) {
-    data.id = safeId(item.id);
-    data.ownerId = safeId(uid);
+    data.id = resolvedId;
+    data.ownerId = resolvedUid;
     data.reminderCreatedAt = String(item.createdAt || new Date().toISOString()).slice(0, 64);
     data.createdAt = serverTimestamp();
   }
@@ -246,10 +270,23 @@ function docToReminderItem(docId: string, data: Record<string, unknown>): Remind
       : createdTs && typeof createdTs.toDate === 'function'
         ? createdTs.toDate().toISOString()
         : new Date().toISOString();
+  const resolvedDueAt =
+    (typeof data.dueAt === 'string' && data.dueAt) ||
+    (typeof data.scheduledAt === 'string' && data.scheduledAt) ||
+    new Date().toISOString();
+  const resolvedNotified =
+    typeof data.lastNotifiedAt === 'string'
+      ? data.lastNotifiedAt
+      : typeof data.notificationSentAt === 'string'
+        ? data.notificationSentAt
+        : null;
 
   return {
     id: typeof data.id === 'string' ? data.id : docId,
+    reminderId: typeof data.reminderId === 'string' ? data.reminderId : docId,
+    userId: typeof data.userId === 'string' ? data.userId : undefined,
     title: typeof data.title === 'string' ? data.title : 'Untitled reminder',
+    description: typeof data.description === 'string' ? data.description : null,
     person: typeof data.person === 'string' ? data.person : null,
     project: typeof data.project === 'string' ? data.project : null,
     category: VALID_CATEGORIES.has(data.category as ReminderCategory)
@@ -258,17 +295,22 @@ function docToReminderItem(docId: string, data: Record<string, unknown>): Remind
     priority: VALID_PRIORITIES.has(data.priority as ReminderPriority)
       ? (data.priority as ReminderPriority)
       : 'medium',
-    dueAt: typeof data.dueAt === 'string' ? data.dueAt : new Date().toISOString(),
+    dueAt: resolvedDueAt,
+    scheduledAt: typeof data.scheduledAt === 'string' ? data.scheduledAt : resolvedDueAt,
+    timezone: typeof data.timezone === 'string' ? data.timezone : null,
     status: VALID_STATUSES.has(data.status as ReminderStatus)
       ? (data.status as ReminderStatus)
       : 'needs_action',
+    snoozeUntil: typeof data.snoozeUntil === 'string' ? data.snoozeUntil : null,
     followUpRule: {
       enabled: Boolean(rawRule.enabled),
       intervalDays: typeof rawRule.intervalDays === 'number' ? rawRule.intervalDays : null,
       description: typeof rawRule.description === 'string' ? rawRule.description : null,
     },
     snoozeCount: typeof data.snoozeCount === 'number' ? data.snoozeCount : 0,
-    lastNotifiedAt: typeof data.lastNotifiedAt === 'string' ? data.lastNotifiedAt : null,
+    lastNotifiedAt: resolvedNotified,
+    notificationSentAt:
+      typeof data.notificationSentAt === 'string' ? data.notificationSentAt : resolvedNotified,
     lastActivityAt: typeof data.lastActivityAt === 'string' ? data.lastActivityAt : fallbackCreated,
     createdAt: fallbackCreated,
     closedAt: typeof data.closedAt === 'string' ? data.closedAt : null,
@@ -334,17 +376,25 @@ function hasValidReminderSchema(uid: string, reminderId: string, data: Record<st
   const expectedUid = safeId(uid);
   const allowedKeys = new Set([
     'id',
+    'reminderId',
     'ownerId',
+    'userId',
     'title',
+    'description',
     'person',
     'project',
     'category',
     'priority',
     'dueAt',
+    'scheduledAt',
+    'timezone',
     'status',
+    'snoozeUntil',
     'followUpRule',
     'snoozeCount',
     'lastNotifiedAt',
+    'notificationSentAt',
+    'claimLockUntil',
     'lastActivityAt',
     'reminderCreatedAt',
     'closedAt',
@@ -1024,9 +1074,155 @@ export async function clearCloudContacts(uid: string): Promise<void> {
   }
 }
 
+function safeHost(endpoint: string): string {
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return 'push-service';
+  }
+}
+
+export async function upsertClientPushSubscription(
+  uid: string,
+  params: {
+    subscriptionId: string;
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+    deviceLabel: string;
+    platform: string;
+    userAgent?: string;
+    enabled?: boolean;
+  }
+): Promise<void> {
+  const resolvedUid = safeId(uid);
+  const resolvedSubId = safeId(params.subscriptionId);
+  const path = `users/${resolvedUid}/pushSubscriptions/${resolvedSubId}`;
+  const ref = doc(db, 'users', resolvedUid, 'pushSubscriptions', resolvedSubId);
+
+  try {
+    // Parent user doc must exist per firestore.rules exists(/users/$(userId)) check
+    const userSnap = await getDoc(doc(db, 'users', resolvedUid));
+    if (!userSnap.exists()) {
+      await ensureUserProfileDoc(resolvedUid, auth.currentUser?.email || null, auth.currentUser?.displayName || null, getDefaultProfile());
+    }
+
+    const snap = await getDoc(ref);
+    const payload = {
+      endpoint: String(params.endpoint).slice(0, 2048),
+      keys: {
+        p256dh: String(params.keys.p256dh).slice(0, 512),
+        auth: String(params.keys.auth).slice(0, 256),
+      },
+      deviceLabel: (params.deviceLabel || 'Web Device').slice(0, 120),
+      platform: (params.platform || 'web').slice(0, 40),
+      userAgent: params.userAgent ? params.userAgent.slice(0, 256) : null,
+      enabled: params.enabled !== false,
+      failureCount: 0,
+      lastError: null,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (snap.exists()) {
+      await updateDoc(ref, payload);
+    } else {
+      await setDoc(ref, {
+        id: resolvedSubId,
+        ownerId: resolvedUid,
+        userId: resolvedUid,
+        ...payload,
+        lastSuccessAt: null,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function listClientPushSubscriptions(uid: string): Promise<PushSubscriptionRecord[]> {
+  const resolvedUid = safeId(uid);
+  const colPath = `users/${resolvedUid}/pushSubscriptions`;
+  try {
+    const q = query(collection(db, colPath), where('ownerId', '==', resolvedUid));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const createdTs = data.createdAt as Timestamp | undefined;
+      const updatedTs = data.updatedAt as Timestamp | undefined;
+      const endpoint = typeof data.endpoint === 'string' ? data.endpoint : '';
+      return {
+        id: typeof data.id === 'string' ? data.id : d.id,
+        ownerId: typeof data.ownerId === 'string' ? data.ownerId : resolvedUid,
+        userId: typeof data.userId === 'string' ? data.userId : resolvedUid,
+        deviceLabel: typeof data.deviceLabel === 'string' ? data.deviceLabel : 'Web Device',
+        platform: typeof data.platform === 'string' ? data.platform : 'web',
+        endpointHost: endpoint ? safeHost(endpoint) : 'push-service',
+        enabled: data.enabled !== false,
+        failureCount: typeof data.failureCount === 'number' ? data.failureCount : 0,
+        lastSuccessAt: typeof data.lastSuccessAt === 'string' ? data.lastSuccessAt : null,
+        lastError: typeof data.lastError === 'string' ? data.lastError : null,
+        createdAt: createdTs?.toDate ? createdTs.toDate().toISOString() : null,
+        updatedAt: updatedTs?.toDate ? updatedTs.toDate().toISOString() : null,
+      } satisfies PushSubscriptionRecord;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+}
+
+export async function removeClientPushSubscription(
+  uid: string,
+  subscriptionId: string
+): Promise<void> {
+  const resolvedUid = safeId(uid);
+  const resolvedSubId = safeId(subscriptionId);
+  const path = `users/${resolvedUid}/pushSubscriptions/${resolvedSubId}`;
+  try {
+    await deleteDoc(doc(db, 'users', resolvedUid, 'pushSubscriptions', resolvedSubId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function listClientNotificationLogs(uid: string): Promise<NotificationLogRecord[]> {
+  const resolvedUid = safeId(uid);
+  const colPath = `users/${resolvedUid}/notificationLogs`;
+  try {
+    const q = query(collection(db, colPath), where('ownerId', '==', resolvedUid));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        const ts = data.createdAt as Timestamp | undefined;
+        const createdAt = ts?.toDate ? ts.toDate().toISOString() : new Date().toISOString();
+        return {
+          id: typeof data.id === 'string' ? data.id : d.id,
+          reminderId: typeof data.reminderId === 'string' ? data.reminderId : '',
+          subscriptionId: typeof data.subscriptionId === 'string' ? data.subscriptionId : null,
+          status: (data.status as NotificationLogRecord['status']) || 'sent',
+          scheduledFor: typeof data.scheduledFor === 'string' ? data.scheduledFor : null,
+          attemptCount: typeof data.attemptCount === 'number' ? data.attemptCount : 1,
+          errorMessage: typeof data.errorMessage === 'string' ? data.errorMessage : null,
+          sentAt: typeof data.sentAt === 'string' ? data.sentAt : null,
+          createdAt,
+        } satisfies NotificationLogRecord;
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 30);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+}
+
 export async function purgeAllUserFirestoreRecords(uid: string): Promise<void> {
   await clearCloudReminders(uid);
   await clearCloudContacts(uid);
+
+  const pushCol = `users/${uid}/pushSubscriptions`;
+  const pushSnap = await getDocs(query(collection(db, pushCol), where('ownerId', '==', uid)));
+  for (const d of pushSnap.docs) {
+    await deleteDoc(d.ref);
+  }
 
   const sessionsCol = `users/${uid}/sessions`;
   const sessionsSnap = await getDocs(query(collection(db, sessionsCol), where('ownerId', '==', uid)));
@@ -1040,7 +1236,8 @@ export async function purgeAllUserFirestoreRecords(uid: string): Promise<void> {
     // Ignore if missing
   }
 
-  // Note: users/{uid}/auditLogs are immutable/append-only in firestore.rules by security policy
+  // Note: users/{uid}/auditLogs and notificationLogs are protected in firestore.rules by security policy
   await deleteDoc(doc(db, 'users', uid));
 }
+
 

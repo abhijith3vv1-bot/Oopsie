@@ -39,16 +39,24 @@ export interface FollowUpRule {
 
 export interface ReminderItem {
   id: string;
+  reminderId?: string;
+  userId?: string;
   title: string;
+  description?: string | null;
   person: string | null;
   project: string | null;
   category: ReminderCategory;
   priority: ReminderPriority;
   dueAt: string;
+  scheduledAt?: string | null;
+  timezone?: string | null;
   status: ReminderStatus;
+  snoozeUntil?: string | null;
   followUpRule: FollowUpRule;
   snoozeCount: number;
   lastNotifiedAt: string | null;
+  notificationSentAt?: string | null;
+  claimLockUntil?: string | null;
   lastActivityAt: string;
   createdAt: string;
   closedAt: string | null;
@@ -354,6 +362,34 @@ export interface AuditLogRecord {
   summary: string;
   severity: 'info' | 'warning' | 'critical';
   deviceLabel: string;
+  createdAt: string;
+}
+
+export interface PushSubscriptionRecord {
+  id: string;
+  ownerId?: string;
+  userId?: string;
+  deviceLabel: string;
+  platform: string;
+  endpointHost?: string;
+  endpoint?: string;
+  enabled: boolean;
+  failureCount: number;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface NotificationLogRecord {
+  id: string;
+  reminderId: string;
+  subscriptionId: string | null;
+  status: 'sent' | 'failed' | 'expired_removed' | 'skipped_duplicate' | 'test_sent';
+  scheduledFor: string | null;
+  attemptCount: number;
+  errorMessage: string | null;
+  sentAt: string | null;
   createdAt: string;
 }
 

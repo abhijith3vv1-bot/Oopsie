@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Bell,
@@ -9,9 +9,12 @@ import {
   Download,
   LogIn,
   LogOut,
+  Monitor,
   Moon,
   Play,
+  Send,
   ShieldCheck,
+  Smartphone,
   Sun,
   Trash2,
   Upload,
@@ -22,6 +25,7 @@ import {
 import type {
   AlarmIntensity,
   AlarmToneId,
+  PushSubscriptionRecord,
   ReminderItem,
   ReminderStyle,
   UserProfile,
@@ -36,10 +40,15 @@ import {
   disablePushNotifications,
   enablePushNotifications,
   getNotificationPermission,
+  getStoredPushSubscriptionInfo,
   isEmbeddedIframe,
+  isIOSHomeScreenRequired,
   isPushEnabled,
   isPushSupported,
+  listRegisteredPushDevices,
+  removeRegisteredPushDevice,
   sendPushNotification,
+  sendServerTestWebPush,
   subscribeToPushState,
 } from '../services/pushNotifications';
 import { exportAllData, parseImportedData } from '../services/storage';
@@ -93,6 +102,14 @@ export function SettingsModal({
     getNotificationPermission()
   );
   const [pushEnabled, setPushEnabledState] = useState<boolean>(() => isPushEnabled());
+  const [iosHomeScreenRequired] = useState<boolean>(() => isIOSHomeScreenRequired());
+  const [registeredDevices, setRegisteredDevices] = useState<PushSubscriptionRecord[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
+  const [sendingServerTest, setSendingServerTest] = useState(false);
+  const [currentSubId, setCurrentSubId] = useState<string | null>(
+    () => getStoredPushSubscriptionInfo()?.subscriptionId ?? null
+  );
   const [isUpdatingPush, setIsUpdatingPush] = useState(false);
   const [testFeedback, setTestFeedback] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
@@ -100,27 +117,49 @@ export function SettingsModal({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const refreshDevices = useCallback(async () => {
+    setCurrentSubId(getStoredPushSubscriptionInfo()?.subscriptionId ?? null);
+    if (!user?.uid) {
+      setRegisteredDevices([]);
+      return;
+    }
+    setLoadingDevices(true);
+    try {
+      const devices = await listRegisteredPushDevices(user.uid);
+      setRegisteredDevices(devices);
+    } finally {
+      setLoadingDevices(false);
+    }
+  }, [user?.uid]);
+
   useEffect(() => {
     const syncState = () => {
       setNotifStatus(getNotificationPermission());
       setPushEnabledState(isPushEnabled());
+      setCurrentSubId(getStoredPushSubscriptionInfo()?.subscriptionId ?? null);
     };
     return subscribeToPushState(syncState);
   }, []);
 
+  useEffect(() => {
+    void refreshDevices();
+  }, [refreshDevices, pushEnabled, notifStatus]);
+
   const handleTogglePushNotifications = async () => {
-    if (!isPushSupported() || isUpdatingPush) return;
+    if ((!isPushSupported() && !iosHomeScreenRequired) || isUpdatingPush) return;
     setIsUpdatingPush(true);
     try {
       if (notifStatus === 'granted' && pushEnabled) {
-        await disablePushNotifications();
+        await disablePushNotifications(user?.uid);
         setPushEnabledState(false);
         setNotifStatus(getNotificationPermission());
-        setTestFeedback('Push notifications paused on this device.');
+        setTestFeedback('Push notifications disabled on this device.');
+        await refreshDevices();
       } else {
-        const res = await enablePushNotifications();
+        const res = await enablePushNotifications(user?.uid);
         setNotifStatus(res.permission);
         setPushEnabledState(res.granted && isPushEnabled());
+        await refreshDevices();
         if (res.granted) {
           await sendPushNotification({
             itemId: 'test-alarm',
@@ -128,13 +167,52 @@ export function SettingsModal({
             body: 'You will receive system notifications when follow-ups are due.',
             tag: `oopsie-enabled-${Date.now()}`,
           });
-          setTestFeedback('Push notifications are active on this device.');
+          setTestFeedback(
+            res.subscribed
+              ? 'Push notifications and Web Push device subscription are active.'
+              : 'Notifications allowed. Sign in and configure VAPID keys to receive background Web Push when the app is closed.'
+          );
         } else if (res.error) {
           setTestFeedback(res.error);
         }
       }
     } finally {
       setIsUpdatingPush(false);
+    }
+  };
+
+  const handleRemoveDevice = async (device: PushSubscriptionRecord) => {
+    if (!user?.uid || removingDeviceId) return;
+    setRemovingDeviceId(device.id);
+    try {
+      const isCurrent = Boolean(currentSubId && currentSubId === device.id);
+      await removeRegisteredPushDevice(user.uid, device.id, isCurrent);
+      await refreshDevices();
+      setTestFeedback(`Removed "${device.deviceLabel}" from push notifications.`);
+    } finally {
+      setRemovingDeviceId(null);
+    }
+  };
+
+  const handleSendServerWebPushTest = async () => {
+    if (!user || sendingServerTest) return;
+    setSendingServerTest(true);
+    try {
+      const res = await sendServerTestWebPush();
+      await refreshDevices();
+      if (res.ok && res.sentCount > 0) {
+        setTestFeedback(
+          `Server Web Push delivered to ${res.sentCount} device${res.sentCount === 1 ? '' : 's'}${
+            res.removedCount > 0 ? ` (${res.removedCount} expired cleaned up)` : ''
+          }.`
+        );
+      } else if (res.ok && res.deviceCount === 0) {
+        setTestFeedback('No registered push devices found yet. Click Enable Notifications first.');
+      } else {
+        setTestFeedback(res.error || 'Server Web Push test failed.');
+      }
+    } finally {
+      setSendingServerTest(false);
     }
   };
 
@@ -150,10 +228,11 @@ export function SettingsModal({
   const handleTestMyAlarm = async () => {
     await unlockAudio();
 
-    if (isPushSupported() && getNotificationPermission() === 'default') {
-      const pushRes = await enablePushNotifications();
+    if (isPushSupported() && getNotificationPermission() === 'default' && !iosHomeScreenRequired) {
+      const pushRes = await enablePushNotifications(user?.uid);
       setNotifStatus(pushRes.permission);
       setPushEnabledState(pushRes.granted && isPushEnabled());
+      await refreshDevices();
     }
 
     const draftProfile: UserProfile = {
@@ -172,6 +251,8 @@ export function SettingsModal({
     parts.push(res.vibrateSupported ? 'vibration pulsed' : 'vibration unavailable on this device');
     if (res.notificationSent) {
       parts.push('push notification sent');
+    } else if (iosHomeScreenRequired) {
+      parts.push('add Oopsie to iPhone Home Screen for iOS Web Push');
     } else if (res.permission === 'denied') {
       parts.push(
         isEmbeddedIframe()
@@ -569,27 +650,54 @@ export function SettingsModal({
             {/* Push notifications & Test my alarm */}
             <div className="rounded-2xl bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[#24212B] dark:text-[#F5F3FA]">
-                    Push Notifications
-                  </p>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-xs font-semibold text-[#24212B] dark:text-[#F5F3FA]">
+                      Push Notifications
+                    </p>
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wide ${
+                        iosHomeScreenRequired
+                          ? 'bg-amber-100/80 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200'
+                          : notifStatus === 'granted' && pushEnabled
+                            ? 'bg-emerald-100/80 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                            : notifStatus === 'denied'
+                              ? 'bg-rose-100/80 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300'
+                              : 'bg-[#EAE4FF]/70 dark:bg-[#2B2444] text-[#4C32A8] dark:text-[#EAE4FF]'
+                      }`}
+                    >
+                      {iosHomeScreenRequired
+                        ? 'Home Screen Required'
+                        : notifStatus === 'unsupported'
+                          ? 'Unsupported'
+                          : notifStatus === 'denied'
+                            ? 'Blocked'
+                            : notifStatus === 'granted' && pushEnabled
+                              ? 'Granted · Active'
+                              : notifStatus === 'granted'
+                                ? 'Granted · Paused'
+                                : 'Permission Needed'}
+                    </span>
+                  </div>
                   <p className="text-[11px] text-[#666173] dark:text-[#A7A2B8]">
-                    {notifStatus === 'unsupported'
-                      ? 'Not supported in this browser'
-                      : notifStatus === 'denied'
-                        ? 'Blocked in browser site settings'
-                        : notifStatus === 'granted' && pushEnabled
-                          ? 'Active on this device with Done & Snooze actions'
-                          : notifStatus === 'granted'
-                            ? 'Paused on this device'
-                            : 'Receive OS alerts when follow-ups are due'}
+                    {iosHomeScreenRequired
+                      ? 'Add Oopsie to your iPhone/iPad Home Screen to enable iOS Web Push'
+                      : notifStatus === 'unsupported'
+                        ? 'Not supported in this browser'
+                        : notifStatus === 'denied'
+                          ? 'Blocked in browser site settings'
+                          : notifStatus === 'granted' && pushEnabled
+                            ? 'Active on this device with Done & Snooze actions'
+                            : notifStatus === 'granted'
+                              ? 'Paused on this device'
+                              : 'Click Enable Notifications to allow background reminder alerts'}
                   </p>
                 </div>
 
-                {notifStatus !== 'unsupported' && (
+                {(notifStatus !== 'unsupported' || iosHomeScreenRequired) && (
                   <button
                     type="button"
-                    disabled={isUpdatingPush || notifStatus === 'denied'}
+                    disabled={isUpdatingPush || notifStatus === 'denied' || iosHomeScreenRequired}
                     onClick={() => void handleTogglePushNotifications()}
                     className={`min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors disabled:opacity-50 ${
                       notifStatus === 'granted' && pushEnabled
@@ -600,22 +708,28 @@ export function SettingsModal({
                     {notifStatus === 'granted' && pushEnabled ? (
                       <>
                         <Bell className="w-3.5 h-3.5" />
-                        <span>Push enabled (Pause)</span>
+                        <span>Disable Notifications</span>
                       </>
                     ) : notifStatus === 'granted' ? (
                       <>
                         <BellOff className="w-3.5 h-3.5" />
-                        <span>Resume push</span>
+                        <span>Enable Notifications</span>
                       </>
                     ) : (
                       <>
                         <Bell className="w-3.5 h-3.5" />
-                        <span>{isUpdatingPush ? 'Enabling...' : 'Enable push'}</span>
+                        <span>{isUpdatingPush ? 'Enabling...' : 'Enable Notifications'}</span>
                       </>
                     )}
                   </button>
                 )}
               </div>
+
+              {iosHomeScreenRequired && (
+                <div className="rounded-xl bg-[#EAE4FF]/45 dark:bg-[#221D35] border border-[#D5CFE6] dark:border-[#3D3361] px-3 py-2.5 text-xs text-[#24212B] dark:text-[#EAE4FF] leading-relaxed">
+                  <strong>iPhone &amp; iPad (iOS 16.4+):</strong> Safari requires installing web apps before enabling Web Push. Tap the <strong>Share</strong> icon in Safari, choose <strong>Add to Home Screen</strong>, open Oopsie from your Home Screen icon, then tap <strong>Enable Notifications</strong>.
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -626,7 +740,91 @@ export function SettingsModal({
                   <BellRing className="w-3.5 h-3.5" />
                   <span>Test alarm &amp; push</span>
                 </button>
+
+                {user && (
+                  <button
+                    type="button"
+                    disabled={sendingServerTest}
+                    onClick={() => void handleSendServerWebPushTest()}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-[#E6E1F2] dark:border-[#2C2740] bg-white dark:bg-[#1A1726] hover:bg-[#EAE4FF]/40 dark:hover:bg-[#241F35] text-xs font-semibold text-[#24212B] dark:text-[#F5F3FA] disabled:opacity-50 transition-colors"
+                  >
+                    <Send className="w-3.5 h-3.5 text-[#7657D5] dark:text-[#B9A7F5]" />
+                    <span>{sendingServerTest ? 'Sending...' : 'Send Server Web Push'}</span>
+                  </button>
+                )}
               </div>
+
+              {user && (
+                <div className="pt-2.5 border-t border-[#E6E1F2] dark:border-[#2C2740] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold text-[#666173] dark:text-[#A7A2B8]">
+                      Registered push devices ({registeredDevices.length})
+                    </p>
+                    {loadingDevices && (
+                      <span className="text-[11px] text-[#8E899E]">Refreshing...</span>
+                    )}
+                  </div>
+
+                  {registeredDevices.length === 0 ? (
+                    <p className="text-[11px] text-[#666173] dark:text-[#A7A2B8]">
+                      No devices subscribed yet. Click <strong>Enable Notifications</strong> on each phone or computer where you want background reminders.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {registeredDevices.map((device) => {
+                        const isCurrent = Boolean(currentSubId && currentSubId === device.id);
+                        const isMobile = device.platform === 'android' || device.platform === 'ios';
+                        const lastSeenStamp = device.lastSuccessAt || device.updatedAt;
+                        return (
+                          <div
+                            key={device.id}
+                            className="flex items-center justify-between gap-2 rounded-xl bg-white dark:bg-[#1A1726] border border-[#E6E1F2] dark:border-[#2C2740] px-3 py-2"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {isMobile ? (
+                                <Smartphone className="w-4 h-4 text-[#7657D5] dark:text-[#B9A7F5] shrink-0" />
+                              ) : (
+                                <Monitor className="w-4 h-4 text-[#7657D5] dark:text-[#B9A7F5] shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="text-xs font-semibold text-[#24212B] dark:text-[#F5F3FA] truncate">
+                                    {device.deviceLabel}
+                                  </p>
+                                  {isCurrent && (
+                                    <span className="px-1.5 py-0.5 rounded bg-[#EAE4FF] dark:bg-[#2B2444] text-[#4C32A8] dark:text-[#EAE4FF] text-[10px] font-medium">
+                                      This device
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-[#666173] dark:text-[#A7A2B8] truncate">
+                                  {device.lastSuccessAt ? 'Last push: ' : 'Registered: '}
+                                  {lastSeenStamp
+                                    ? new Date(lastSeenStamp).toLocaleDateString([], {
+                                        month: 'short',
+                                        day: 'numeric',
+                                      })
+                                    : 'Active'}
+                                </p>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              disabled={removingDeviceId === device.id}
+                              onClick={() => void handleRemoveDevice(device)}
+                              aria-label={`Remove ${device.deviceLabel}`}
+                              className="min-h-[36px] px-2.5 py-1 rounded-lg border border-[#E6E1F2] dark:border-[#2C2740] hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-medium text-rose-600 dark:text-rose-400 shrink-0 disabled:opacity-50 transition-colors"
+                            >
+                              {removingDeviceId === device.id ? 'Removing...' : 'Remove'}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {notifStatus === 'denied' && (
@@ -636,7 +834,7 @@ export function SettingsModal({
             )}
 
             {testFeedback && (
-              <p className="text-xs text-[#666173] dark:text-[#A7A2B8] bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] rounded-xl px-3 py-2">
+              <p className="text-xs text-[#666173] dark:text-[#A7A2B8] bg-[#FAF9FC] dark:bg-[#12101A] border border-[#E6E1F2] dark:border-[#2C2740] rounded-xl px-3 py-2 leading-relaxed">
                 {testFeedback}
               </p>
             )}
